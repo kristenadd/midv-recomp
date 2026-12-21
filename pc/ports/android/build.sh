@@ -3,7 +3,7 @@
 # the Arcade1Up cabinet's Cortex-A53s), with the Android SDK's command-line tools (no Gradle). One game an APK: the
 # cabinet has little room (installing needs about twice an APK's size), and Grid Start shows each as a tile of its own.
 #
-#   pc/ports/android/build.sh [ROM folder] [usa|world ...]
+#   pc/ports/android/build.sh [ROM folder] [usa|world|offroad ...]
 #
 # ROM folder: the one with crusnusa.zip and crusnwld.zip (MAME's sets); roms/ in the repository's main folder by default.
 # Needs: the Android SDK (ANDROID_HOME, or ~/Library/Android/sdk) with an NDK, build-tools and a platform; a JDK
@@ -23,7 +23,7 @@ pc=$(cd "$(dirname "$0")/../.." && pwd)
 port=$pc/ports/android
 roms=${1:-$pc/../roms}
 shift || true
-games=${*:-usa world}
+games=${*:-usa world offroad}
 sdk=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 ndk=${ANDROID_NDK:-$(ls -d "$sdk"/ndk/* | sort -V | tail -1)}
 build_tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -1)
@@ -33,7 +33,7 @@ java_home=${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null || dirname "$(dirnam
 host=$pc/build-host
 out=$pc/build-android
 cflags="-mcpu=cortex-a53"
-for z in crusnusa crusnwld; do [ -f "$roms/$z.zip" ] || { echo "no $roms/$z.zip"; exit 1; }; done
+for z in crusnusa crusnwld offroadc; do [ -f "$roms/$z.zip" ] || echo "(no $roms/$z.zip: its game's APK cannot be made)"; done
 
 # 1. the recompiler, for this machine
 cmake -S "$pc" -B "$host" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
@@ -60,6 +60,7 @@ for game in $games; do
 	case $game in
 		usa) ver=4.5; zip=crusnusa; label="Cruis'n USA"; apk=CruisnUSA ;;
 		world) ver=world-2.5; zip=crusnwld; label="Cruis'n World"; apk=CruisnWorld ;;
+		offroad) ver=offroad-1.63; zip=offroadc; label="Off Road Challenge"; apk=OffRoadChallenge ;;
 		*) echo "unknown game $game"; exit 1 ;;
 	esac
 	stage=$out/apk-$game
@@ -69,8 +70,17 @@ for game in $games; do
 	"$tc/llvm-strip" -o "$lib/libmidv.so" "$out/libmidv.so"
 	# 3. the game's recompiled program (made again when the cores or the generated code change: about a minute)
 	module=$out/modules/libmidv_$game.so
+	# (the profile of a race on the cabinet, when profile.sh has made one: the hot code laid out together - Off Road
+	#  Challenge's main CPU 24 -> 12 ms a frame on the Cortex-A53; without it the module is made as it is)
+	pgo_flags=""
+	if [ -f "$out/pgo/$ver.profdata" ]; then
+		pgo_flags="-ffunction-sections -fprofile-use=$out/pgo/$ver.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+		echo "$game: laid out with the profile $out/pgo/$ver.profdata"
+	else
+		echo "$game: no profile (ports/android/profile.sh makes one on the cabinet; Off Road Challenge needs it for full speed)"
+	fi
 	"$host/bin/cruisn_mkmodule" --generator "$host/bin/cruisn_headless" --compiler "$tc/armv7a-linux-androideabi26-clang++" \
-		--target-flags "$cflags -mthumb -Os -static-libstdc++ -Qunused-arguments -Wl,--build-id=sha1" --src "$pc/src" --rom "$(cd "$roms" && pwd)/$zip.zip" --ver "$ver" \
+		--target-flags "$cflags -mthumb -Os -static-libstdc++ -Qunused-arguments -Wl,--build-id=sha1 $pgo_flags" --src "$pc/src" --rom "$(cd "$roms" && pwd)/$zip.zip" --ver "$ver" \
 		--out "$module" --work "$out/modules/work-$game"
 	"$tc/llvm-strip" -o "$lib/libmidv_$game.so" "$module"
 	# (the ROM set in the APK only when asked for: the cabinet has little room - otherwise the app reads it from its own

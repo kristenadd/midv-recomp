@@ -49,7 +49,10 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--press") && i + 1 < argc)
 		{   // name@frame+dur  e.g. test@2000+10
 			std::string a = argv[++i]; char n[32]; int at, dur;
-			if (sscanf(a.c_str(), "%31[a-z0-9]@%d+%d", n, &at, &dur) == 3)
+			unsigned raw = 0; char word = 0;
+			if (sscanf(a.c_str(), "in%cx%x@%d+%d", &word, &raw, &at, &dur) == 4 && (word == '0' || word == '1'))
+				evs.push_back({at, dur, uint16_t(raw), word == '1'});   // (in0x<hex> / in1x<hex>: a bit of the input word itself)
+			else if (sscanf(a.c_str(), "%31[a-z0-9]@%d+%d", n, &at, &dur) == 3)
 			{
 				std::string nm = n; uint16_t b = 0;
 				if (nm == "test") b = in0bit::TEST; else if (nm == "coin") b = in0bit::COIN1;

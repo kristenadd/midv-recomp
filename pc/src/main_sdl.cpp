@@ -95,6 +95,7 @@ public:
 		m->rom_patches.world_garage_timeout = true;
 		m->cpu_debug().jit_enabled = true;
 		m->reset();
+		if (m_offroad) m->steady_cadence = m->native_schedule_ready() ? 3 : 0;   // (the reset's hooks find Off Road's waits)
 		// static and strict, as the game programs run (main_win.cpp)
 		m->cpu_debug().jit_static = m->cpu_debug().jit_strict = true;
 		if (m->dcs()) m->dcs()->cpu_debug().jit_static = m->dcs()->cpu_debug().jit_strict = true;

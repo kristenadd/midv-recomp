@@ -206,20 +206,29 @@ an ARM64 build and an x86-64 build give the same pictures and sound, bit for bit
 
 ### Android (the Arcade1Up cabinet)
 
-Cruis'n USA and Cruis'n World as two APKs for 32-bit ARM (`armeabi-v7a`), aimed at the Arcade1Up Ridge Racer cabinet
-(four Cortex-A53s, 32-bit Android 10): both hold full speed there in a race. The recompiler runs on the Mac and the
+Cruis'n USA, Cruis'n World and Off Road Challenge as three APKs for 32-bit ARM (`armeabi-v7a`), aimed at the Arcade1Up
+Ridge Racer cabinet (four Cortex-A53s, 32-bit Android 10). Cruis'n USA and World hold full speed there in a race with
+room to spare (10 ms of emulation a frame of 17.26); Off Road Challenge holds it in its first course (12-16 ms) and
+comes within a few percent of it in its heaviest stretches. The recompiler runs on the Mac and the
 NDK compiles the games' programs for the cabinet; the machine spreads over the cores (main CPU, rasteriser and sound
 CPU each on a core of their own; the picture's palette on the GPU), with the same pictures and sound as everywhere.
 
 ```
-pc/ports/android/build.sh                                   # roms/ by default; writes pc/build-android/CruisnUSA.apk, CruisnWorld.apk
+pc/ports/android/profile.sh                                 # once, with the cabinet on adb: a race's profile per game
+pc/ports/android/build.sh                                   # roms/ by default; CruisnUSA.apk, CruisnWorld.apk, OffRoadChallenge.apk
 adb install -r pc/build-android/CruisnUSA.apk
 adb push roms/crusnusa.zip /storage/<card>/Android/data/com.kaddington.midvrecomp.usa/files/
 adb shell am start -n com.kaddington.midvrecomp.usa/com.kaddington.midvrecomp.MidvActivity
 ```
 
 On the cabinet the game reads the wheel, the pedals (their travel learned) and the buttons itself: START, LIVE a coin,
-VIEW the next view, the shifter the gears; START + LIVE held quits, VIEW + LIVE held is the TEST switch.
+VIEW the next view, the shifter the gears; START + LIVE held quits, VIEW + LIVE held is the TEST switch. In Off Road
+Challenge START is also the nitro, as on its own cabinet.
+
+The profile (`profile.sh`) lays each game's recompiled program out with its hot code together: the A53's 32 KB
+instruction cache is what limits a program of tens of megabytes. Off Road Challenge needs it (24 -> 12 ms a frame); the
+Cruis'n games gain a quarter. It has to be made on the cabinet itself (a profile from another processor does not fit),
+and made again after a change to the recompiler or the cores.
 
 The Windows program lives in [`pc/`](pc). [`original-source/`](original-source) is Cruis'n USA's original 1994 source
 code, unchanged - the reference for every patch. More: [how the recompilation works](pc/docs/RECOMPILATION.md),

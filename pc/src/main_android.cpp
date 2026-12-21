@@ -6,7 +6,8 @@
 //   core 3  the sound CPU, a frame behind        core 0  the system, the picture (GLES 3), the sound output (AAudio)
 // The picture is the boards' own software one; the palette is looked up on the GPU (MidVUnit::palette_on_display).
 //
-// Each game is an APK of its own (assets/game.txt names it; the launch extra `game` = usa | world overrides). Its ROM
+// Each game is an APK of its own (assets/game.txt names it; the launch extra `game` = usa | world | offroad overrides).
+// Off Road Challenge: START is also the nitro (the game's own button), VIEW its three views as in the Cruis'n games. Its ROM
 // set comes with it (assets/roms) and is copied to the app's folder on the first start; the saves (NVRAM, the pedals'
 // travel) are kept there too.
 //
@@ -573,10 +574,10 @@ void android_main(android_app *app)
 			AAsset_close(a);
 		}
 	if (game.empty()) game = "usa";
-	const bool world = game == "world";
-	const std::string version = world ? "world-2.5" : "4.5";
-	const std::string zip = world ? "crusnwld.zip" : "crusnusa.zip";
-	LOG("%s: version %s", world ? "Cruis'n World" : "Cruis'n USA", version.c_str());
+	const bool world = game == "world", offroad = game == "offroad";
+	const std::string version = world ? "world-2.5" : offroad ? "offroad-1.63" : "4.5";
+	const std::string zip = world ? "crusnwld.zip" : offroad ? "offroadc.zip" : "crusnusa.zip";
+	LOG("%s: version %s", world ? "Cruis'n World" : offroad ? "Off Road Challenge" : "Cruis'n USA", version.c_str());
 	// The ROM set: the launch's extra `rom`, the app's own folder on a memory card or the phone's shared storage
 	// (/storage/<volume>/Android/data/<package>/files: no permission needed, and adb can put it there), the app's
 	// internal folder - or the APK's own copy (a build with INCLUDE_ROMS=1), copied to the internal folder once.
@@ -612,15 +613,15 @@ void android_main(android_app *app)
 
 	// the recompiled program: a library of the APK (lib/armeabi-v7a, found by its name)
 	std::string err;
-	if (!recomp_load_module(world ? "libmidv_world.so" : "libmidv_usa.so", err)) { LOG("recompiled program: %s", err.c_str()); g_quit.store(true); }
+	if (!recomp_load_module(world ? "libmidv_world.so" : offroad ? "libmidv_offroad.so" : "libmidv_usa.so", err)) { LOG("recompiled program: %s", err.c_str()); g_quit.store(true); }
 	auto m = std::make_unique<MidVUnit>();
 	if (!g_quit.load() && !m->load_roms(rom, version, err)) { LOG("ROM: %s", err.c_str()); g_quit.store(true); }
-	const uint16_t dsw = world ? 0xf9ec : 0xf9bf;
+	const uint16_t dsw = world ? 0xf9ec : offroad ? 0xfffd : 0xf9bf;   // (config/settings.h dsw_world, dsw_offroad, dsw_usa)
 	if (!g_quit.load())
 	{
 		// as the other game programs (main_win.cpp, main_sdl.cpp): static and strict, the game's own schedule
-		const int schedule = (world || m->usa_label("MWAIT0")) ? 3 : 1;
-		m->rom_patches.cruise_leg_rate = !world;
+		const int schedule = offroad ? (m->native_schedule_ready() ? 3 : 0) : (world || m->usa_label("MWAIT0")) ? 3 : 1;
+		m->rom_patches.cruise_leg_rate = !world && !offroad;
 		m->steady_cadence = schedule;
 		m->rom_patches.world_garage_timeout = true;
 		m->cpu_debug().jit_enabled = true;
@@ -631,6 +632,10 @@ void android_main(android_app *app)
 		m->dcs_core = 3;
 		m->on_frame_ready = on_frame;
 		m->reset();
+		// (Off Road Challenge's waits are found by the reset's hooks: its native schedule only now - asked before the
+		//  reset, the game ran time-sliced, a fifth slower on the cabinet)
+		if (offroad) m->steady_cadence = m->native_schedule_ready() ? 3 : 0;
+		LOG("schedule %d", m->steady_cadence);
 		m->cpu_debug().jit_static = m->cpu_debug().jit_strict = true;
 		if (m->dcs()) m->dcs()->cpu_debug().jit_static = m->dcs()->cpu_debug().jit_strict = true;
 		if (!m->load_nvram(data + "/" + version + ".nv")) m->load_default_nvram();
@@ -673,6 +678,7 @@ void android_main(android_app *app)
 			if (f % 600 >= 30 && f % 600 < 40) m->inputs.in0 &= uint16_t(~in0bit::COIN1);
 			if (f % 180 >= 100 && f % 180 < 110) m->inputs.in0 &= uint16_t(~in0bit::START);
 			if (f > 200) m->inputs.accel = 255;
+			if (f > 200) m->inputs.gear = 3;   // (Off Road's manual gearbox: a gear that moves the truck)
 		}
 		const double t0 = os::seconds();
 		m->run_frame();
