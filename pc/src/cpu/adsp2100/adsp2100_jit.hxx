@@ -358,6 +358,10 @@ uint32_t adsp21xx_device::jit_compile(uint32_t pc, bool single)
 		// a write to data memory: the board may restart the CPU there
 		const bool data_write_op = ((top == 0x12 || top == 0x13) && BIT(op, 15)) || (top >= 0x68 && top <= 0x6f) || (top >= 0x78 && top <= 0x7f) ||
 			(top >= 0x90 && top <= 0xbf);
+		// a read of data memory: the board may end the time slice there (the polling address eats cycles: m_jit_break 2,
+		// the interpreter stops after that instruction)
+		const bool data_read_op = ((top == 0x12 || top == 0x13) && !BIT(op, 15)) || (top >= 0x60 && top <= 0x67) ||
+			(top >= 0x70 && top <= 0x77) || (top >= 0x80 && top <= 0x8f) || top >= 0xc0;
 		// these see the cycle count and the program counter as the interpreter has them, and may go elsewhere
 		const bool full = generic || irq_write;
 		const bool pc_matters = flow || full || loop_end || (top >= 0x14 && top <= 0x17);
@@ -533,7 +537,7 @@ uint32_t adsp21xx_device::jit_compile(uint32_t pc, bool single)
 				e.b({0x81, 0xBB}); e.d(pc_off); e.d(a + 1);   // cmp dword [rbx + pc], a + 1
 				e.b({0x0F, 0x85}); exits.push_back({e.p, pending, 0}); e.d(0);   // jne out     (a loop went back, an interrupt was taken)
 			}
-			if (data_write_op)
+			if (data_write_op || data_read_op)
 			{
 				e.b({0x83, 0xBB}); e.d(break_off); e.b({0x00});               // cmp dword [rbx + break], 0
 				e.b({0x0F, 0x85}); exits.push_back({e.p, pending, a + 1}); e.d(0);   // jne out (the CPU was restarted, the slice ended)

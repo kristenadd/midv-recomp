@@ -180,6 +180,9 @@ static void emit_block(std::string &o, const adsp21xx_device::RecompKey &k, cons
 		const bool loop_end = (k.loopmask >> i) & 1;
 		const bool data_write_op = ((top == 0x12 || top == 0x13) && (op & 0x8000)) || (top >= 0x68 && top <= 0x6f) || (top >= 0x78 && top <= 0x7f) ||
 			(top >= 0x90 && top <= 0xbf);
+		// a read of data memory: the board may end the time slice there (the polling address eats cycles: m_jit_break 2)
+		const bool data_read_op = ((top == 0x12 || top == 0x13) && !(op & 0x8000)) || (top >= 0x60 && top <= 0x67) ||
+			(top >= 0x70 && top <= 0x77) || (top >= 0x80 && top <= 0x8f) || top >= 0xc0;
 		const bool full = generic || irq_write;
 		const bool pc_matters = flow || full || loop_end || (top >= 0x14 && top <= 0x17);
 		const bool may_leave = (full || loop_end) && !flow;
@@ -288,7 +291,7 @@ static void emit_block(std::string &o, const adsp21xx_device::RecompKey &k, cons
 		{
 			if (may_leave) put("\tif (c->m_pc != 0x%04X) { c->m_icount -= %s; return; }\n", a + 1, P().c_str());
 			// (m_jit_break 1: the CPU was restarted; 2: the slice ended - on at the next instruction)
-			if (data_write_op) put("\tif (c->m_jit_break) { c->m_icount -= %s; if (c->m_jit_break == 2) c->m_pc = 0x%04X; return; }\n", P().c_str(), a + 1);
+			if (data_write_op || data_read_op) put("\tif (c->m_jit_break) { c->m_icount -= %s; if (c->m_jit_break == 2) c->m_pc = 0x%04X; return; }\n", P().c_str(), a + 1);
 		}
 	}
 	o += "}\n";
