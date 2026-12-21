@@ -28,7 +28,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#include <emmintrin.h>
 
 #include "emu/mame_sched.h"
 
@@ -36,7 +35,11 @@
 #define NAME(x) x, #x
 #define FUNC(x) &x, #x
 #define ATTR_COLD
+#if defined(_MSC_VER)
 #define ATTR_FORCE_INLINE __forceinline
+#else
+#define ATTR_FORCE_INLINE inline __attribute__((always_inline))
+#endif
 #define EXPECTED(x) (x)
 #define UNEXPECTED(x) (x)
 #define ALLOW_SAVE_TYPE(x)

@@ -8,6 +8,12 @@
 #include "../cpu/adsp2100/adsp_recomp_registry.h"
 #include "../cpu/mips3/mips3_recomp_registry.h"
 
+#if defined(_WIN32)
+#define CRUISN_RC_EXPORT extern "C" __declspec(dllexport)
+#else
+#define CRUISN_RC_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
 const CruisnRcHost *cruisn_rc_host = nullptr;
 const Mips3RcHost *mips3_rc_host = nullptr;   // (the MIPS blocks' calls into the program: set when the program attaches them)
 
@@ -25,7 +31,7 @@ void mips3_recomp_register(Mips3RecompSet *set) { set->next = g_mips3; g_mips3 =
 const Mips3RecompSet *mips3_recomp_sets() { return g_mips3; }
 
 // abi: the program's CRUISN_RC_MODULE_ABI; a module made for another one is not used
-extern "C" __declspec(dllexport) int cruisn_recomp_module(unsigned abi, const CruisnRcHost *host, C3xRecompSet **c3x, AdspRecompSet **adsp)
+CRUISN_RC_EXPORT int cruisn_recomp_module(unsigned abi, const CruisnRcHost *host, C3xRecompSet **c3x, AdspRecompSet **adsp)
 {
 	if (abi != CRUISN_RC_MODULE_ABI) return 0;
 	cruisn_rc_host = host;
@@ -36,7 +42,7 @@ extern "C" __declspec(dllexport) int cruisn_recomp_module(unsigned abi, const Cr
 
 // The MIPS blocks (California Speed, the Seattle board), asked for apart: abi is the program's MIPS3_RC_ABI. The program
 // hands over its table of calls when it attaches a set to its CPU (Mips3RecompSet::host).
-extern "C" __declspec(dllexport) int cruisn_recomp_mips3(unsigned abi, Mips3RecompSet **mips3)
+CRUISN_RC_EXPORT int cruisn_recomp_mips3(unsigned abi, Mips3RecompSet **mips3)
 {
 	if (abi != MIPS3_RC_ABI) return 0;
 	*mips3 = g_mips3;

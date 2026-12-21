@@ -25,7 +25,10 @@
 
 #include <cstring>
 
+#include "platform/os.h"
+#if CRUISN_X86_JIT
 #include <windows.h>
+#endif
 
 namespace {
 constexpr size_t kCodeBytes = 48u << 20;
@@ -159,7 +162,8 @@ uint32_t tms320c3x_device::jit_compile(uint32_t pc, bool ahead, bool single)
 	if (!m_jit_mem)
 	{
 		// (the static program: the buffer holds the blocks' counters only, and is not memory code can run from)
-		m_jit_mem = static_cast<uint8_t *>(VirtualAlloc(nullptr, kCodeBytes, MEM_COMMIT | MEM_RESERVE, jit_static ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE));
+		// (off Windows x86-64 nothing is translated: the buffer is never code there either)
+		m_jit_mem = static_cast<uint8_t *>(os::alloc_pages(kCodeBytes, !jit_static && CRUISN_X86_JIT));
 		if (!m_jit_mem) { jit_enabled = false; return kJitNone; }
 		jit_flush();
 	}
@@ -218,9 +222,21 @@ uint32_t tms320c3x_device::jit_compile(uint32_t pc, bool ahead, bool single)
 	}
 	if (recomp_missed && recomp_enabled && c3x_recomp_sets()) recomp_missed->push_back(single ? pc | 0x80000000u : pc);
 	if (!ahead && recomp_enabled && c3x_recomp_sets()) recomp_late++;
-	if (jit_static)
+#if !CRUISN_X86_JIT
+	if (recomp_collect)
 	{
-		// no block of the recompiled program: nothing is translated. The search ahead leaves the address alone; the run
+		// The recompiler where nothing can be translated: the block is formed as the translator forms it and kept (it is
+		// what recomp_keep and recomp_write see), and the run loop interprets its instructions (see run()).
+		blk.interp = true;
+		m_jit_used += size_t(e.p - begin);
+		m_jit_blocks.push_back(blk);
+		return uint32_t(m_jit_blocks.size() - 1);
+	}
+#endif
+	if (jit_static || !CRUISN_X86_JIT)
+	{
+		// no block of the recompiled program: nothing is translated (and where the translator cannot run - anywhere but
+		// Windows x86-64 - never). The search ahead leaves the address alone; the run
 		// loop gets a block without code, which stands for "interpret the instruction here" until memory changes there.
 		if (ahead) return kJitNone;
 		if (recomp_late_pcs < 16)
@@ -239,6 +255,7 @@ uint32_t tms320c3x_device::jit_compile(uint32_t pc, bool ahead, bool single)
 		return uint32_t(m_jit_blocks.size() - 1);
 	}
 
+#if CRUISN_X86_JIT
 	// The entry for a block that ends and goes straight on to this one (jit_entry): the frame is the other block's, and what
 	// the run loop tests before it runs a block is tested here - room in the time slice for all of the block, no repeat
 	// mode, memory unchanged since the block was last compared. Anything else: back to the run loop.
@@ -1328,6 +1345,10 @@ uint32_t tms320c3x_device::jit_compile(uint32_t pc, bool ahead, bool single)
 	blk.code = reinterpret_cast<void (*)(tms320c3x_device *)>(start);
 	m_jit_blocks.push_back(blk);
 	return uint32_t(m_jit_blocks.size() - 1);
+#else
+	(void)exits; (void)delay; (void)delay_special; (void)pc_off; (void)ic_off; (void)st_off; (void)dl_off;
+	return kJitNone;   // (not reached: the branch above returns where nothing is translated)
+#endif
 }
 
 // The program translated before it runs.

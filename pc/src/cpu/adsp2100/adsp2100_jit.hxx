@@ -25,8 +25,17 @@
 // Program RAM is also data (the DCS program reads tables from it and writes to it), and it is loaded while the program
 // runs: a block keeps the words it was made from and is compared with memory every time it is entered.
 
+#include "platform/jit_arch.h"
 #ifndef ADSP_RC_COPY
+#include "platform/os.h"
+#if CRUISN_X86_JIT
 #include <windows.h>
+#endif
+#define ADSP_JIT_ALLOC(bytes, exec) os::alloc_pages(bytes, exec)
+#elif defined(_WIN32)
+#define ADSP_JIT_ALLOC(bytes, exec) VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, (exec) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE)
+#else
+#define ADSP_JIT_ALLOC(bytes, exec) nullptr   // (a module's copy of the core never translates)
 #endif
 
 namespace {
@@ -90,7 +99,7 @@ uint32_t adsp21xx_device::jit_compile(uint32_t pc, bool single)
 {
 	if (!m_jit_mem)
 	{
-		m_jit_mem = static_cast<uint8_t *>(VirtualAlloc(nullptr, kAdspCodeBytes, MEM_COMMIT | MEM_RESERVE, jit_static ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE));
+		m_jit_mem = static_cast<uint8_t *>(ADSP_JIT_ALLOC(kAdspCodeBytes, !jit_static && CRUISN_X86_JIT));
 		if (!m_jit_mem) { jit_enabled = false; return kJitNone; }
 		m_jit_index[0].assign(0x4000, 0u);
 		m_jit_index[1].assign(0x4000, 0u);
@@ -150,9 +159,19 @@ uint32_t adsp21xx_device::jit_compile(uint32_t pc, bool single)
 		if (adsp_recomp_sets()) jit_translated++;
 		if (adsp_recomp_sets() && recomp_missed) { recomp_missed->push_back(pc | (single ? 0x80000000u : 0u)); recomp_missed->push_back(blk.count); recomp_missed->push_back(blk.loopmask); recomp_missed->push_back(blk.words[0]); }
 	}
-	if (jit_static)
+#if !CRUISN_X86_JIT
+	if (recomp_collect && !single)
 	{
-		// (no block of the recompiled program: a block without code, "interpret the instruction here")
+		// (the recompiler where nothing is translated: the block formed and kept, its instructions interpreted)
+		m_jit_blocks.push_back(blk);
+		jit_compiled++;
+		return uint32_t(m_jit_blocks.size() - 1);
+	}
+#endif
+	if (jit_static || !CRUISN_X86_JIT)
+	{
+		// (no block of the recompiled program: a block without code, "interpret the instruction here"; off Windows
+		// x86-64 nothing is ever translated)
 		blk.count = 1;
 		blk.loopmask &= 1;
 		m_jit_blocks.push_back(blk);
@@ -161,6 +180,9 @@ uint32_t adsp21xx_device::jit_compile(uint32_t pc, bool single)
 	}
 #endif
 
+#if !CRUISN_X86_JIT
+	return kJitNone;   // (nothing is translated here; a module's copy of the core never gets this far)
+#else
 	const uint8_t *const self = reinterpret_cast<const uint8_t *>(this);
 	auto off = [&](const void *m) { return uint32_t(reinterpret_cast<const uint8_t *>(m) - self); };
 	auto inside = [&](const void *m) { return reinterpret_cast<const uint8_t *>(m) >= self && reinterpret_cast<const uint8_t *>(m) < self + sizeof(*this); };
@@ -531,6 +553,7 @@ uint32_t adsp21xx_device::jit_compile(uint32_t pc, bool single)
 	m_jit_blocks.push_back(blk);
 	jit_compiled++;
 	return uint32_t(m_jit_blocks.size() - 1);
+#endif
 }
 
 // the time slice as translated code (run() has set the cycle count and taken the interrupts)
@@ -540,6 +563,29 @@ void adsp21xx_device::run_translated()
 	// resets the sound board is written over by the program it loads)
 	if (recomp_collect && m_jit_mem && ++m_recomp_tick >= 256) { m_recomp_tick = 0; recomp_follow(false); }
 	if (recomp_stopped) { m_icount = 0; return; }
+#if !CRUISN_X86_JIT
+	if (recomp_collect)
+	{
+		// the recompiler's run where nothing is translated: every instruction interpreted, the translator's blocks formed
+		// and kept where they begin (not inside the block recorded last)
+		do
+		{
+			if (m_collect_left > 0 && m_pc == m_collect_next) { m_collect_left--; m_collect_next++; }
+			else if (m_pc <= 0x3fff)
+			{
+				m_collect_left = 0;
+				if (!m_jit_mem && jit_compile(m_pc, false) == kJitNone && !m_jit_mem) return;
+				uint32_t *slot = &m_jit_index[0][m_pc];
+				if (*slot != 0 && *slot != kJitNone && std::memcmp(m_jit_blocks[*slot].source, m_jit_blocks[*slot].words, size_t(m_jit_blocks[*slot].count) * sizeof(uint32_t)) != 0) *slot = 0;
+				if (*slot == 0) *slot = jit_compile(m_pc, false);
+				if (*slot != kJitNone) { m_collect_next = m_pc + 1; m_collect_left = m_jit_blocks[*slot].count - 1u; }
+			}
+			interpret_one();
+			jit_interpreted++;
+		} while (m_icount > 0);
+		return;
+	}
+#endif
 	do
 	{
 		while (m_pc <= 0x3fff)

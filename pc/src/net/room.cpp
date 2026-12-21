@@ -7,13 +7,15 @@
 #include <cstdio>
 #include <cstring>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
+#include "sock.h"
+#include "platform/os.h"
+#ifdef _WIN32
 #include <winhttp.h>
 #include <iphlpapi.h>
+#else
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 
 namespace room {
 
@@ -25,6 +27,7 @@ struct Wsa
 	Wsa() { WSADATA d; WSAStartup(MAKEWORD(2, 2), &d); }
 	~Wsa() { WSACleanup(); }
 };
+#ifdef _WIN32
 std::wstring wide(const std::string &s)
 {
 	if (s.empty()) return L"";
@@ -41,6 +44,15 @@ std::string narrow(const wchar_t *w)
 	if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
 	return s;
 }
+#else
+std::wstring wide(const std::string &s) { return std::wstring(s.begin(), s.end()); }   // (only ASCII goes this way: URLs, headers)
+std::string narrow(const wchar_t *w)
+{
+	std::string o;
+	for (; w && *w; w++) o += char(*w);
+	return o;
+}
+#endif
 std::vector<std::string> split(const std::string &s, char c)
 {
 	std::vector<std::string> out;
@@ -82,7 +94,7 @@ std::string local_ip()
 	to.sin_port = htons(53);
 	inet_pton(AF_INET, "192.0.2.1", &to.sin_addr);
 	sockaddr_in me{};
-	int len = sizeof me;
+	socklen_t len = sizeof me;
 	if (connect(s, reinterpret_cast<sockaddr *>(&to), sizeof to) == 0 && getsockname(s, reinterpret_cast<sockaddr *>(&me), &len) == 0)
 	{
 		char buf[64] = {};
@@ -97,6 +109,27 @@ std::vector<std::string> local_ips()
 	std::vector<std::string> ips;
 	const std::string first = local_ip();
 	if (!first.empty()) ips.push_back(first);
+#ifndef _WIN32
+	// (the system's interfaces: up, not the loopback, IPv4)
+	ifaddrs *list = nullptr;
+	if (getifaddrs(&list) != 0) return ips;
+	for (const ifaddrs *a = list; a; a = a->ifa_next)
+	{
+		if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET || !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK)) continue;
+		// (the bridges of virtual machines and containers: networks inside this machine)
+		const std::string what = a->ifa_name ? a->ifa_name : "";
+		bool inside = false;
+		for (const char *k : {"bridge", "docker", "vmnet", "vboxnet", "utun", "veth"}) inside |= what.rfind(k, 0) == 0;
+		if (inside) continue;
+		char text[64] = {};
+		if (!inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in *>(a->ifa_addr)->sin_addr, text, sizeof text)) continue;
+		const std::string ip = text;
+		if (ip.rfind("169.254.", 0) == 0 || ip == "0.0.0.0") continue;
+		if (std::find(ips.begin(), ips.end(), ip) == ips.end()) ips.push_back(ip);
+	}
+	freeifaddrs(list);
+	return ips;
+#else
 	ULONG size = 16384;
 	std::vector<uint8_t> buf(size);
 	if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data()), &size) == ERROR_BUFFER_OVERFLOW)
@@ -124,6 +157,7 @@ std::vector<std::string> local_ips()
 		}
 	}
 	return ips;
+#endif
 }
 
 // ---- the router's port (UPnP). The router is asked directly: found by the search on the PC's own network card
@@ -132,6 +166,7 @@ std::vector<std::string> local_ips()
 
 namespace {
 // a web request: plain text back; `send` and `headers` for the router's SOAP calls
+#ifdef _WIN32
 bool http(const wchar_t *verb, const std::string &url, std::string &body, std::string &error, const std::string &send = std::string(), const std::wstring &headers = std::wstring())
 {
 	body.clear();
@@ -173,6 +208,67 @@ bool http(const wchar_t *verb, const std::string &url, std::string &body, std::s
 	return ok;
 }
 
+#else
+bool http(const wchar_t *verb, const std::string &url, std::string &body, std::string &error, const std::string &send = std::string(), const std::wstring &headers = std::wstring())
+{
+	// plain HTTP/1.0 over a socket: the router's UPnP (always http) and a lobby at an http address. (An https lobby
+	// needs a TLS library this build does not have yet.)
+	body.clear();
+	if (url.rfind("https://", 0) == 0) { error = "https is not supported in this build"; return false; }
+	if (url.rfind("http://", 0) != 0) { error = "not a web address"; return false; }
+	std::string rest = url.substr(7), hostport, path = "/";
+	const size_t slash = rest.find('/');
+	hostport = slash == std::string::npos ? rest : rest.substr(0, slash);
+	if (slash != std::string::npos) path = rest.substr(slash);
+	std::string host = hostport, port = "80";
+	if (const size_t colon = hostport.rfind(':'); colon != std::string::npos) { host = hostport.substr(0, colon); port = hostport.substr(colon + 1); }
+	if (host.empty()) { error = "not a web address"; return false; }
+	Wsa wsa;
+	addrinfo hints{}, *res = nullptr;
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) { error = "no answer"; return false; }
+	const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	bool ok = false;
+	if (s != INVALID_SOCKET)
+	{
+		timeval tv{};
+		tv.tv_sec = 4;
+		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof tv);
+		setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv), sizeof tv);
+		if (connect(s, res->ai_addr, socklen_t(res->ai_addrlen)) == 0)
+		{
+			std::string req = narrow(verb) + " " + path + " HTTP/1.0\r\nHost: " + hostport + "\r\nUser-Agent: MidVRecomp\r\nConnection: close\r\n";
+			req += narrow(headers.c_str());
+			if (!send.empty() || narrow(verb) == "POST") req += "Content-Length: " + std::to_string(send.size()) + "\r\n";
+			req += "\r\n" + send;
+			size_t at = 0;
+			while (at < req.size()) { const auto n = ::send(s, req.data() + at, int(req.size() - at), 0); if (n <= 0) break; at += size_t(n); }
+			std::string all;
+			for (;;)
+			{
+				char buf[2048];
+				const auto n = recv(s, buf, sizeof buf, 0);
+				if (n <= 0) break;
+				all.append(buf, size_t(n));
+				if (all.size() > 65536 + 4096) break;
+			}
+			int status = 0;
+			std::sscanf(all.c_str(), "HTTP/%*d.%*d %d", &status);
+			const size_t head_end = all.find("\r\n\r\n");
+			if (head_end != std::string::npos) body = all.substr(head_end + 4, 65536);
+			ok = status == 200;
+			if (!ok) error = status ? "the answer was " + std::to_string(status) : "no answer";
+		}
+		else error = "no answer";
+		closesocket(s);
+	}
+	else error = "no answer";
+	freeaddrinfo(res);
+	return ok;
+}
+
+#endif
 struct Gateway { std::string control, service; };   // where the port mapping is asked, and of which service
 
 std::string between(const std::string &s, const std::string &a, const std::string &b, size_t from = 0)
@@ -433,7 +529,7 @@ std::vector<Found> lan_find(int port, int ms)
 		{
 			char buf[256];
 			sockaddr_in from{};
-			int flen = sizeof from;
+			socklen_t flen = sizeof from;
 			const int n = recvfrom(s, buf, sizeof buf - 1, 0, reinterpret_cast<sockaddr *>(&from), &flen);
 			if (n <= 0) continue;
 			any = true;
@@ -522,9 +618,7 @@ std::string g_log_path, g_log_who;
 void log_open()
 {
 	if (!g_log_path.empty()) return;
-	char exe[MAX_PATH] = {};
-	GetModuleFileNameA(nullptr, exe, MAX_PATH);
-	std::string p = exe;
+	std::string p = os::exe_path();
 	const size_t slash = p.find_last_of("\\/");
 	g_log_who = p.substr(slash == std::string::npos ? 0 : slash + 1);
 	if (const size_t dot = g_log_who.rfind('.'); dot != std::string::npos) g_log_who.erase(dot);
@@ -558,8 +652,8 @@ void log(const char *format, ...)
 	va_end(va);
 	std::lock_guard<std::mutex> g(g_log_lock);
 	log_open();
-	SYSTEMTIME t;
-	GetLocalTime(&t);
+	const os::LocalTime lt = os::local_time();
+	struct { int wYear, wMonth, wDay, wHour, wMinute, wSecond, wMilliseconds; } t{lt.year, lt.month, lt.day, lt.hour, lt.minute, lt.second, lt.millisecond};
 	if (FILE *f = std::fopen(g_log_path.c_str(), "a"))
 	{
 		std::fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d.%03d [%s] %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, g_log_who.c_str(), text);

@@ -24,10 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "../net/sock.h"
 
 namespace {
 const bool g_log = std::getenv("VUNITCOMM_LOG") != nullptr;
@@ -3070,7 +3067,7 @@ void VunitComm::check_sockets()
 		{
 			char q[64];
 			sockaddr_in from{};
-			int flen = sizeof from;
+			socklen_t flen = sizeof from;
 			const int n = recvfrom(SOCKET(m_udp), q, sizeof q, 0, reinterpret_cast<sockaddr *>(&from), &flen);
 			if (n <= 0) break;
 			if (!lan_reply.empty() && size_t(n) == lan_question.size() && std::memcmp(q, lan_question.data(), size_t(n)) == 0)
@@ -3079,7 +3076,7 @@ void VunitComm::check_sockets()
 		for (;;)
 		{
 			sockaddr_in from{};
-			int flen = sizeof from;
+			socklen_t flen = sizeof from;
 			const SOCKET s = accept(SOCKET(m_listen), reinterpret_cast<sockaddr *>(&from), &flen);
 			if (s == INVALID_SOCKET) break;
 			char who[64] = "?";
@@ -3117,14 +3114,8 @@ void VunitComm::check_sockets()
 			{
 				prepare(s);
 				connect(s, res->ai_addr, int(res->ai_addrlen));
-				fd_set w, e;
-				FD_ZERO(&w);
-				FD_SET(s, &w);
-				FD_ZERO(&e);
-				FD_SET(s, &e);
-				timeval tv{0, 250000};
 				int code = WSAETIMEDOUT;
-				if (select(0, nullptr, &w, &e, &tv) >= 1 && FD_ISSET(s, &w))
+				if (sock_connect_wait(s, 250000, code))
 				{
 					m_peers.push_back({uintptr_t(s), {}, {}, 0, 1});
 					vc_log("VUNIT_COMM: joined %s:%d\n", m_address.c_str(), m_port);
@@ -3133,7 +3124,6 @@ void VunitComm::check_sockets()
 				}
 				else
 				{
-					if (FD_ISSET(s, &e)) { int len = sizeof code; getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&code), &len); }
 					closesocket(s);
 					// (one attempt a second: the first is written down, then every tenth)
 					if (m_tries++ % 10 == 0) room::log("link: the host's game at %s:%d is not reached (attempt %d): %s", m_address.c_str(), m_port, m_tries, room::wsa_text(code).c_str());

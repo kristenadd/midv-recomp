@@ -177,6 +177,33 @@ cmake -S pc -B pc/build -DCRUISN_ROMS=<folder with the ROM zips>
 cmake --build pc/build --config Release
 ```
 
+### macOS (and the way to Linux and Android)
+
+The machines, the recompiler and a portable game program (`midv`, SDL3) build on macOS with Apple's clang. Nothing is
+translated while a game runs: the x86 translator is built on Windows x64 only, and the recompiler collects the game's
+code without it, so the modules are made by the same compiler that builds the program.
+
+```
+brew install cmake ninja sdl3
+cmake -S pc -B pc/build-mac -G Ninja -DCMAKE_BUILD_TYPE=Release -DCRUISN_ROMS=<folder with the ROM zips> \
+      "-DCRUISN_MODULES=4.5;world-2.5;offroad-1.63;exotica-2.4;calspeed-2.1a"
+cmake --build pc/build-mac
+pc/build-mac/bin/midv --game usa        # usa, world, offroad, exotica, calspeed; without --game it asks
+```
+
+The modules go to `pc/build-mac/modules/<version>.dylib` (about a minute each). `CRUISN_MODULES` lists only the
+versions your zips hold: `world-2.4` and `world-1.3` need a merged `crusnwld.zip` (the clones in it). `midv` looks for
+the ROM zips in a `roms/` folder above it (or `--rom`), California Speed's disk at `roms/calspeed/calspeed.chd`; the
+saves go to `~/Library/Application Support/MidVRecomp/`.
+
+Keys: arrows steer, gas and brake (Z, X too), 5 or C coin, 1 or Enter start, A / Space shift up, S down, F5-F8 a gear,
+Q W E views, R radio, F2 test, P pause, F11 or Cmd+F full screen, Esc quits. A game controller: left stick, triggers,
+Start, Back (coin), shoulders shift.
+
+So far the picture is the boards' software renderers (MAME's pixels); the OpenGL / Vulkan renderers, the launcher and
+online play are still Windows only. All floating point is compiled without fused multiply-add (`-ffp-contract=off`):
+an ARM64 build and an x86-64 build give the same pictures and sound, bit for bit.
+
 The Windows program lives in [`pc/`](pc). [`original-source/`](original-source) is Cruis'n USA's original 1994 source
 code, unchanged - the reference for every patch. More: [how the recompilation works](pc/docs/RECOMPILATION.md),
 [state and open work](pc/docs/STATUS.md).

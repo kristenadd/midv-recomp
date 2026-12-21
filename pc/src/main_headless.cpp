@@ -81,6 +81,7 @@ int main(int argc, char **argv)
 	// A crash in translated code: which block of the game it was in (the guest address), before the program ends.
 	static MidVUnit *crash_machine = nullptr;
 	crash_machine = &m;
+#ifdef _WIN32
 	SetUnhandledExceptionFilter([](EXCEPTION_POINTERS *e) -> LONG {
 		const void *at = e->ExceptionRecord->ExceptionAddress;
 		const uint32_t block = crash_machine->cpu_debug().jit_guest_pc(at);
@@ -101,6 +102,7 @@ int main(int argc, char **argv)
 		fflush(stderr);
 		return EXCEPTION_EXECUTE_HANDLER;
 	});
+#endif
 	if (!m.load_roms(rom, ver, err)) { fprintf(stderr, "ROM error: %s\n", err.c_str()); return 1; }
 	if (m.is_world()) m.inputs.dsw = 0xf9ec;
 	if (m.is_offroad()) m.inputs.dsw = 0xfffd;   // (MAME's defaults: no link, USA coinage, the gear switch normally open)

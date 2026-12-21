@@ -13,11 +13,33 @@ set(CRUISN_ROMS "" CACHE PATH "folder with crusnusa.zip / crusnwld.zip / offroad
 set(CRUISN_MODULES "4.5;world-2.4;world-2.5;world-1.3;offroad-1.63;exotica-2.4;calspeed-2.1a" CACHE STRING "versions a recompiled module is made for")
 set(CRUISN_ZIG "${CMAKE_SOURCE_DIR}/third_party/zig/zig.exe")
 set(CRUISN_MODULE_FILES "")
-
-add_executable(cruisn_mkmodule tools/recomp/mkmodule.cpp src/platform/recomp_make.cpp)
+# (not Windows: the module is made by the compiler this build uses, as a shared library; CRUISN_MODULE_TARGET_FLAGS for a
+#  cross build - Android's target and sysroot)
+set(CRUISN_MODULE_TARGET_FLAGS "" CACHE STRING "extra flags for compiling and linking a recompiled module (not Windows)")
+if(WIN32)
+  set(module_ext dll)
+  add_executable(cruisn_mkmodule tools/recomp/mkmodule.cpp src/platform/recomp_make.cpp)
+  set(have_module_compiler FALSE)
+  if(EXISTS "${CRUISN_ZIG}")
+    set(have_module_compiler TRUE)
+  endif()
+  set(module_compiler_args --zig ${CRUISN_ZIG})
+else()
+  if(APPLE)
+    set(module_ext dylib)
+  else()
+    set(module_ext so)
+  endif()
+  add_executable(cruisn_mkmodule tools/recomp/mkmodule.cpp src/platform/recomp_make_posix.cpp)
+  set(have_module_compiler TRUE)
+  set(module_compiler_args --compiler ${CMAKE_CXX_COMPILER})
+  if(CRUISN_MODULE_TARGET_FLAGS)
+    list(APPEND module_compiler_args --target-flags "${CRUISN_MODULE_TARGET_FLAGS}")
+  endif()
+endif()
 target_include_directories(cruisn_mkmodule PRIVATE src)
 
-if(CRUISN_ROMS AND EXISTS "${CRUISN_ZIG}")
+if(CRUISN_ROMS AND have_module_compiler)
   set(module_dir ${CMAKE_BINARY_DIR}/modules)
   file(MAKE_DIRECTORY ${module_dir})
   foreach(v IN LISTS CRUISN_MODULES)
@@ -46,16 +68,16 @@ if(CRUISN_ROMS AND EXISTS "${CRUISN_ZIG}")
     else()
       set(zip "${CRUISN_ROMS}/crusnusa.zip")
     endif()
-    add_custom_command(OUTPUT ${module_dir}/${v}.dll
-      COMMAND cruisn_mkmodule --generator $<TARGET_FILE:${generator}> --zig ${CRUISN_ZIG} --src ${CMAKE_SOURCE_DIR}/src
-              --rom ${zip} --ver ${v} --out ${module_dir}/${v}.dll --work ${module_dir}/work-${v} --cache ${module_dir}/zig-cache
-      DEPENDS ${generator} cruisn_mkmodule ${generator_sources} src/compat/cruisn_rc_module.cpp src/compat/cruisn_rc_host.h src/compat/emu_compat.h
+    add_custom_command(OUTPUT ${module_dir}/${v}.${module_ext}
+      COMMAND cruisn_mkmodule --generator $<TARGET_FILE:${generator}> ${module_compiler_args} --src ${CMAKE_SOURCE_DIR}/src
+              --rom ${zip} --ver ${v} --out ${module_dir}/${v}.${module_ext} --work ${module_dir}/work-${v} --cache ${module_dir}/zig-cache
+      DEPENDS ${generator} cruisn_mkmodule ${generator_sources} src/compat/cruisn_rc_module.cpp src/compat/cruisn_rc_host.h src/compat/emu_compat.h src/platform/recomp_make_posix.cpp
               src/cpu/tms320c3x/320c3x_ops.ipp src/cpu/tms320c3x/tms320c3x.cpp src/cpu/tms320c3x/tms320c3x.h
               src/cpu/adsp2100/adsp2100.cpp src/cpu/adsp2100/adsp2100.h src/cpu/adsp2100/2100ops.hxx src/cpu/adsp2100/adsp2100_jit.hxx
               ${extra_depends}
       COMMENT "Recompiling the program of version ${v} from ${zip}"
       VERBATIM)
-    list(APPEND CRUISN_MODULE_FILES ${module_dir}/${v}.dll)
+    list(APPEND CRUISN_MODULE_FILES ${module_dir}/${v}.${module_ext})
   endforeach()
   add_custom_target(cruisn_modules ALL DEPENDS ${CRUISN_MODULE_FILES})
   message(STATUS "Recompiled modules: ${CRUISN_MODULES} from ${CRUISN_ROMS}")

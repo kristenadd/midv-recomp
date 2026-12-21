@@ -869,6 +869,9 @@ protected:
 	size_t m_jit_used = 0;
 	bool m_jit_flush = false;
 	int m_jit_why = 0;
+	// (recomp_collect where nothing is translated, CRUISN_X86_JIT 0: the block recorded last, whose instructions the
+	// run loop is interpreting - the address of the next one and how many are left, so that no block is formed inside it)
+	uint32_t m_collect_next = 0, m_collect_left = 0;
 	void jit_flush();
 	uint32_t jit_compile(uint32_t pc, bool ahead = false, bool single = false);
 	void jit_precompile();

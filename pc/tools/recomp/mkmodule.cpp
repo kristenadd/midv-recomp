@@ -26,15 +26,24 @@ int main(int argc, char **argv)
 		else if (k == "--out") out = v;
 		else if (k == "--work") work = v;
 		else if (k == "--cache") cache = v;   // (the compiler's own libraries, made once; default: beside the work folder)
+		else if (k == "--compiler") tools.compiler = v;           // (not Windows: the C++ compiler, default c++)
+		else if (k == "--target-flags") tools.target_flags = v;   // (not Windows: what the compiler is told besides)
 	}
-	if (tools.generator.empty() || tools.zig.empty() || tools.src.empty() || rom.empty() || ver.empty() || out.empty() || work.empty())
+#ifdef _WIN32
+	const bool need_zig = true;
+#else
+	const bool need_zig = false;
+#endif
+	if (tools.generator.empty() || (need_zig && tools.zig.empty()) || tools.src.empty() || rom.empty() || ver.empty() || out.empty() || work.empty())
 	{
 		std::fprintf(stderr, "usage: cruisn_mkmodule --generator <exe> --zig <zig.exe> --src <folder> --rom <zip> --ver <version> --out <dll> --work <folder>\n");
 		return 2;
 	}
 	// (backslashes: the paths go into Windows command lines)
 	if (cache.empty()) cache = work + "-zig-cache";
+#ifdef _WIN32
 	for (std::string *p : {&tools.generator, &tools.zig, &tools.src, &rom, &out, &work, &cache}) for (char &c : *p) if (c == '/') c = '\\';
+#endif
 	RecompBuildStep ui;
 	std::string last;
 	ui.say = [&](const std::string &t) {

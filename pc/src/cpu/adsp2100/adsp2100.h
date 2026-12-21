@@ -106,6 +106,7 @@ public:
 	struct RecompKey { uint32_t pc, count, loopmask; uint32_t words[32]; bool operator<(const RecompKey &o) const; };   // (32: kJitMax)
 	CRUISN_VECTOR(RecompKey) m_recomp_kept;
 	uint32_t m_recomp_tick = 0;     // (recomp_collect) time slices since the code was last followed
+	uint32_t m_collect_next = 0, m_collect_left = 0;   // (recomp_collect, nothing translated: the recorded block being interpreted)
 
 	CRUISN_FUNCTION(void(int port, uint32_t data)) on_sport_tx;
 	CRUISN_FUNCTION(uint32_t(int port))            on_sport_rx;

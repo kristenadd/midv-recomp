@@ -11,8 +11,7 @@
 ***************************************************************************/
 
 #include "rgbutil.h"
-
-#include <emmintrin.h>
+#include "../bilinear_exact.h"
 
 namespace mvd {
 
@@ -220,91 +219,20 @@ void rgbaint_t::bilinear_filter_rgbaint(u32 rgb00, u32 rgb01, u32 rgb10, u32 rgb
 	m_b = _mm_extract_epi16(color01, 0);
 }
 
-#elif defined(__ARM_NEON)
-
-#include <arm_neon.h>
-
-u32 rgbaint_t::bilinear_filter(u32 rgb00, u32 rgb01, u32 rgb10, u32 rgb11, u8 u, u8 v) noexcept
-{
-	// interpolate on u axis
-	const uint16x8_t colorx0 = vmulq_n_u16(vmovl_u8(vcreate_u8((u64(rgb10) << 32) | rgb00)), 256U - u);
-	const uint16x8_t colorx1 = vmulq_n_u16(vmovl_u8(vcreate_u8((u64(rgb11) << 32) | rgb01)), u);
-	const uint32x4_t color0x = vaddq_u32(vmovl_u16(vget_low_u16(colorx0)), vmovl_u16(vget_low_u16(colorx1)));
-	const uint32x4_t color1x = vaddq_u32(vmovl_u16(vget_high_u16(colorx0)), vmovl_u16(vget_high_u16(colorx1)));
-
-	// interpolate on v axis
-	const uint32x4_t color = vaddq_u32(vmulq_n_u32(color0x, 256U - v), vmulq_n_u32(color1x, v));
-
-	// scale and saturate
-	const uint16x4_t color16 = vqmovn_u32(vshrq_n_u32(color, 16));
-	return vget_lane_u32(vreinterpret_u32_u8(vqmovn_u16(vcombine_u16(color16, color16))), 0);
-}
-
-void rgbaint_t::bilinear_filter_rgbaint(u32 rgb00, u32 rgb01, u32 rgb10, u32 rgb11, u8 u, u8 v) noexcept
-{
-	// interpolate on u axis
-	const uint16x8_t colorx0 = vmulq_n_u16(vmovl_u8(vcreate_u8((u64(rgb10) << 32) | rgb00)), 256U - u);
-	const uint16x8_t colorx1 = vmulq_n_u16(vmovl_u8(vcreate_u8((u64(rgb11) << 32) | rgb01)), u);
-	const uint32x4_t color0x = vaddq_u32(vmovl_u16(vget_low_u16(colorx0)), vmovl_u16(vget_low_u16(colorx1)));
-	const uint32x4_t color1x = vaddq_u32(vmovl_u16(vget_high_u16(colorx0)), vmovl_u16(vget_high_u16(colorx1)));
-
-	// interpolate on v axis and scale
-	const uint32x4_t color = vshrq_n_u32(vaddq_u32(vmulq_n_u32(color0x, 256U - v), vmulq_n_u32(color1x, v)), 16);
-
-	m_a = s32(vgetq_lane_u32(color, 3));
-	m_r = s32(vgetq_lane_u32(color, 2));
-	m_g = s32(vgetq_lane_u32(color, 1));
-	m_b = s32(vgetq_lane_u32(color, 0));
-}
-
 #else
 
+// every other processor: the x64 result computed in plain C++ (MAME's NEON and generic filters round differently)
 u32 rgbaint_t::bilinear_filter(u32 rgb00, u32 rgb01, u32 rgb10, u32 rgb11, u8 u, u8 v) noexcept
 {
-	// interpolate on u axis
-	const u32 ag00 = ((rgb00 >> 8) & 0x00ff00ff) * (256U  - u);
-	const u32 rb00 = ((rgb00 >> 0) & 0x00ff00ff) * (256U  - u);
-	const u32 ag10 = ((rgb10 >> 8) & 0x00ff00ff) * (256U  - u);
-	const u32 rb10 = ((rgb10 >> 0) & 0x00ff00ff) * (256U  - u);
-	const u32 ag01 = ((rgb01 >> 8) & 0x00ff00ff) * u;
-	const u32 rb01 = ((rgb01 >> 0) & 0x00ff00ff) * u;
-	const u32 ag11 = ((rgb11 >> 8) & 0x00ff00ff) * u;
-	const u32 rb11 = ((rgb11 >> 0) & 0x00ff00ff) * u;
-	const u32 ag0x = ((ag00 >> 1) & 0x7fff7fff) + ((ag01 >> 1) & 0x7fff7fff);
-	const u32 rb0x = ((rb00 >> 1) & 0x7fff7fff) + ((rb01 >> 1) & 0x7fff7fff);
-	const u32 ag1x = ((ag10 >> 1) & 0x7fff7fff) + ((ag11 >> 1) & 0x7fff7fff);
-	const u32 rb1x = ((rb10 >> 1) & 0x7fff7fff) + ((rb11 >> 1) & 0x7fff7fff);
-
-	// interpolate on v axis
-	const u32 a = (((ag0x >> 16) * (256U - v)) + ((ag1x >> 16) * v)) >> 15;
-	const u32 r = (((rb0x >> 16) * (256U - v)) + ((rb1x >> 16) * v)) >> 15;
-	const u32 g = (((ag0x & 0xffffU) * (256U - v)) + ((ag1x & 0xffffU) * v)) >> 15;
-	const u32 b = (((rb0x & 0xffffU) * (256U - v)) + ((rb1x & 0xffffU) * v)) >> 15;
-
-	return (a << 24) | (r << 16) | (g << 8) | (b << 0);
+	return bilinear_exact::filter(rgb00, rgb01, rgb10, rgb11, u, v);
 }
 
 void rgbaint_t::bilinear_filter_rgbaint(u32 rgb00, u32 rgb01, u32 rgb10, u32 rgb11, u8 u, u8 v) noexcept
 {
-	// interpolate on u axis
-	const u32 ag00 = ((rgb00 >> 8) & 0x00ff00ff) * (256U  - u);
-	const u32 rb00 = ((rgb00 >> 0) & 0x00ff00ff) * (256U  - u);
-	const u32 ag10 = ((rgb10 >> 8) & 0x00ff00ff) * (256U  - u);
-	const u32 rb10 = ((rgb10 >> 0) & 0x00ff00ff) * (256U  - u);
-	const u32 ag01 = ((rgb01 >> 8) & 0x00ff00ff) * u;
-	const u32 rb01 = ((rgb01 >> 0) & 0x00ff00ff) * u;
-	const u32 ag11 = ((rgb11 >> 8) & 0x00ff00ff) * u;
-	const u32 rb11 = ((rgb11 >> 0) & 0x00ff00ff) * u;
-	const u32 ag0x = ((ag00 >> 1) & 0x7fff7fff) + ((ag01 >> 1) & 0x7fff7fff);
-	const u32 rb0x = ((rb00 >> 1) & 0x7fff7fff) + ((rb01 >> 1) & 0x7fff7fff);
-	const u32 ag1x = ((ag10 >> 1) & 0x7fff7fff) + ((ag11 >> 1) & 0x7fff7fff);
-	const u32 rb1x = ((rb10 >> 1) & 0x7fff7fff) + ((rb11 >> 1) & 0x7fff7fff);
-
-	// interpolate on v axis
-	m_a = (((ag0x >> 16) * (256U - v)) + ((ag1x >> 16) * v)) >> 15;
-	m_r = (((rb0x >> 16) * (256U - v)) + ((rb1x >> 16) * v)) >> 15;
-	m_g = (((ag0x & 0xffffU) * (256U - v)) + ((ag1x & 0xffffU) * v)) >> 15;
-	m_b = (((rb0x & 0xffffU) * (256U - v)) + ((rb1x & 0xffffU) * v)) >> 15;
+	m_a = s32(bilinear_exact::channel(rgb00, rgb01, rgb10, rgb11, 24, u, v));
+	m_r = s32(bilinear_exact::channel(rgb00, rgb01, rgb10, rgb11, 16, u, v));
+	m_g = s32(bilinear_exact::channel(rgb00, rgb01, rgb10, rgb11, 8, u, v));
+	m_b = s32(bilinear_exact::channel(rgb00, rgb01, rgb10, rgb11, 0, u, v));
 }
 
 #endif

@@ -6,7 +6,7 @@
 #include "cpu/tms320c3x/tms320c3x.h"
 
 #include <vector>
-#include <windows.h>
+#include "platform/os.h"
 
 // the MIPS sets the program knows (mips3_recomp_registry.h): a module's, registered when it is loaded; the game program
 // attaches them to its CPU (mips3_recomp_attach, which also checks the set's layout)
@@ -18,15 +18,15 @@ const Mips3RecompSet *mips3_recomp_sets() { return g_mips3; }
 
 bool recomp_load_module(const std::string &dll, std::string &err)
 {
-	HMODULE h = LoadLibraryA(dll.c_str());
-	if (!h) { err = "cannot load " + dll + " (error " + std::to_string(GetLastError()) + ")"; return false; }
+	void *h = os::lib_open(dll, err);
+	if (!h) return false;
 	using Entry = int (*)(unsigned, const CruisnRcHost *, C3xRecompSet **, AdspRecompSet **);
-	auto entry = reinterpret_cast<Entry>(GetProcAddress(h, "cruisn_recomp_module"));
+	auto entry = reinterpret_cast<Entry>(os::lib_symbol(h, "cruisn_recomp_module"));
 	C3xRecompSet *c3x = nullptr;
 	AdspRecompSet *adsp = nullptr;
 	if (!entry || !entry(CRUISN_RC_MODULE_ABI, cruisn_rc_host_table(), &c3x, &adsp))
 	{
-		FreeLibrary(h);
+		os::lib_close(h);
 		err = dll + " is not a recompiled module of this program";
 		return false;
 	}
@@ -41,7 +41,7 @@ bool recomp_load_module(const std::string &dll, std::string &err)
 	// (a module with MIPS blocks: California Speed; their layout is checked when they are attached to a CPU)
 	std::vector<Mips3RecompSet *> ms;
 	using MipsEntry = int (*)(unsigned, Mips3RecompSet **);
-	if (auto mips_entry = reinterpret_cast<MipsEntry>(GetProcAddress(h, "cruisn_recomp_mips3")))
+	if (auto mips_entry = reinterpret_cast<MipsEntry>(os::lib_symbol(h, "cruisn_recomp_mips3")))
 	{
 		Mips3RecompSet *first = nullptr;
 		if (!mips_entry(MIPS3_RC_ABI, &first)) { err = dll + " was made for another build of this program"; return false; }

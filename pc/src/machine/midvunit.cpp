@@ -17,19 +17,14 @@
 #include "telemetry.h"
 #include "../perf.h"
 
-#include <windows.h>
+#include "../platform/os.h"
 namespace {
 struct PerfTimer
 {
 	double &acc;
-	LARGE_INTEGER t0;
-	explicit PerfTimer(double &a) : acc(a) { QueryPerformanceCounter(&t0); }
-	~PerfTimer()
-	{
-		static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
-		LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
-		acc += double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(f.QuadPart);
-	}
+	uint64_t t0;
+	explicit PerfTimer(double &a) : acc(a), t0(os::ticks()) {}
+	~PerfTimer() { acc += double(os::ticks() - t0) * 1000.0 / double(os::tick_rate()); }
 };
 }
 namespace {
@@ -581,9 +576,7 @@ void MidVUnit::update_clock()
 namespace {
 double host_ms()
 {
-	static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
-	LARGE_INTEGER t; QueryPerformanceCounter(&t);
-	return double(t.QuadPart) * 1000.0 / double(f.QuadPart);
+	return double(os::ticks()) * 1000.0 / double(os::tick_rate());
 }
 }
 
@@ -1210,9 +1203,9 @@ void MidVUnit::pic_write(uint8_t data)
 		break;
 	case 3:
 	{
-		SYSTEMTIME now; GetLocalTime(&now);
-		if (fixed_clock) { now = SYSTEMTIME{}; now.wYear = 1996; now.wMonth = 11; now.wDay = 11; now.wDayOfWeek = 1; now.wHour = 12; }
-		const int t[7] = {now.wSecond, now.wMinute, now.wHour, int(now.wDayOfWeek) + 1, now.wDay, now.wMonth, int(now.wYear) - 1994};
+		os::LocalTime now = os::local_time();
+		if (fixed_clock) { now = os::LocalTime{}; now.year = 1996; now.month = 11; now.day = 11; now.day_of_week = 1; now.hour = 12; }
+		const int t[7] = {now.second, now.minute, now.hour, now.day_of_week + 1, now.day, now.month, now.year - 1994};
 		m_pic_index = 0; m_pic_total = 7;
 		for (int i = 0; i < 7; i++) m_pic_buffer[i] = m_pic_time_written ? m_pic_time[i] : uint8_t(((t[i] / 10) << 4) | (t[i] % 10));
 		break;

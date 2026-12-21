@@ -392,6 +392,31 @@ int tms320c3x_device::run(int cycles)
 			// looked up again after every call. Off Road Challenge, whose program is half as large again as Cruis'n's,
 			// fills the buffer in a race; writing through the old pointer ended the program.)
 			auto slot_of = [&]() { uint32_t *sl = m_jit_ipage[0][m_pc >> PAGE_SHIFT]; return sl ? sl + (m_pc & (PAGE_WORDS - 1)) : jit_slot(m_pc, 0); };
+#if !CRUISN_X86_JIT
+			if (recomp_collect)
+			{
+				// The recompiler's run where nothing is translated: the interpreter runs every instruction (the reference),
+				// and where a block begins - not at an instruction of the block recorded last - the translator's block is
+				// formed and kept, as its run would have made it. What ran is noted as the translated run notes it.
+				if (m_collect_left > 0 && m_pc == m_collect_next) { m_collect_left--; m_collect_next++; goto interpret; }
+				m_collect_left = 0;
+				uint32_t *cs = slot_of();
+				if (*cs == 0) { const uint32_t made = jit_compile(m_pc); cs = slot_of(); *cs = made; jit_compiled++; }
+				if (*cs != kJitNone)
+				{
+					JitBlock *b = &m_jit_blocks[*cs];
+					if (!jit_valid(b)) { *cs = 0; continue; }   // (the code there has changed: formed again)
+					if (b->pc < kJitSpan)
+					{
+						if (m_recomp_ran.empty()) m_recomp_ran.assign(kJitSpan, 0);
+						for (uint32_t w = 0; w < b->count && b->pc + w < kJitSpan; w++) m_recomp_ran[b->pc + w] = 1;
+					}
+					m_collect_next = m_pc + 1;
+					m_collect_left = b->count - 1u;
+				}
+				goto interpret;
+			}
+#endif
 			uint32_t *slot = slot_of();
 			if (*slot == 0) { const uint32_t made = jit_compile(m_pc); slot = slot_of(); *slot = made; jit_compiled++; jit_late[m_pc < kJitSpan ? 0 : 1]++; }
 			if (*slot != kJitNone)

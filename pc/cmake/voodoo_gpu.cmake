@@ -10,10 +10,14 @@ target_compile_features(voodoo_gpu PUBLIC cxx_std_20)
 # game program uses the class: both targets are made after this file (cmake/seattle.cmake, CMakeLists.txt), so they get
 # it at the end of the configuration
 function(voodoo_gpu_link_targets)
-  if(TARGET calspeed_headless)
+  if(TARGET calspeed_headless AND WIN32)
     target_sources(calspeed_headless PRIVATE src/seattle_gpu_headless.cpp src/video/gl_backend.cpp src/video/vk_backend.cpp
                 src/video/bezel.cpp src/config/settings.cpp)
     target_link_libraries(calspeed_headless PRIVATE voodoo_gpu volk)
+  elseif(TARGET calspeed_headless)
+    # (no GPU backend off Windows yet: --gpu says so; the software picture is the Voodoo's own)
+    target_sources(calspeed_headless PRIVATE src/seattle_gpu_headless_none.cpp)
+    target_link_libraries(calspeed_headless PRIVATE voodoo_gpu)
   endif()
   if(TARGET cruisn_launcher)
     target_link_libraries(cruisn_launcher PRIVATE voodoo_gpu)

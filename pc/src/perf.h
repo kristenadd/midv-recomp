@@ -7,18 +7,9 @@
 #include <string>
 #include <vector>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include "platform/os.h"
 
-inline double perf_now_ms()
-{
-	static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
-	LARGE_INTEGER c;
-	QueryPerformanceCounter(&c);
-	return double(c.QuadPart) * 1000.0 / double(f.QuadPart);
-}
+inline double perf_now_ms() { return double(os::ticks()) * 1000.0 / double(os::tick_rate()); }
 
 class PerfStats
 {

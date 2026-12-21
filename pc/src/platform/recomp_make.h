@@ -17,6 +17,10 @@ struct RecompTools
 	std::string generator;   // the headless machine (cruisn_headless.exe / compiler\cruisn_recompile.exe)
 	std::string zig;         // zig.exe
 	std::string src;         // the folder with the processor cores' sources (src, or compiler\src)
+	// (every platform but Windows: the system's C++ compiler instead of Zig, and what it is told besides - an Android
+	//  build's target and sysroot, say. The module is a shared library for the platform the compiler makes code for.)
+	std::string compiler = "c++";
+	std::string target_flags;
 };
 
 enum class RecompMade { Yes, GivenUp, Failed };

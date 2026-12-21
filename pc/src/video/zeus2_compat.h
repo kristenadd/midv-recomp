@@ -12,7 +12,13 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#if defined(__SSE2__) || defined(_M_X64)
+#define ZEUS2_SSE2 1
 #include <emmintrin.h>
+#else
+#define ZEUS2_SSE2 0
+#endif
+#include "bilinear_exact.h"
 
 namespace zeus2c {
 
@@ -52,6 +58,7 @@ private:
 	uint32_t m_data;
 };
 
+#if ZEUS2_SSE2
 // rgbaint_t::bilinear_filter as MAME builds it for x64 (SSE2)
 struct rgbaint_t
 {
@@ -86,6 +93,17 @@ struct rgbaint_t
 		return uint32_t(_mm_cvtsi128_si32(color01));
 	}
 };
+
+#else
+// the same result in plain C++ on every other processor (bilinear_exact.h)
+struct rgbaint_t
+{
+	static uint32_t bilinear_filter(uint32_t rgb00, uint32_t rgb01, uint32_t rgb10, uint32_t rgb11, uint8_t u, uint8_t v)
+	{
+		return bilinear_exact::filter(rgb00, rgb01, rgb10, rgb11, u, v);
+	}
+};
+#endif
 
 // poly_manager<float, ObjectType, MaxParams>: the parts zeus2.cpp uses
 template <class Owner, class ObjectType, int MaxParams>

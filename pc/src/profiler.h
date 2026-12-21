@@ -4,6 +4,24 @@
 // the report has a third list: the share of the samples each function is in, itself or through what it called.
 #pragma once
 
+#ifndef _WIN32
+// (the sampling profiler reads the program database: Windows only. Elsewhere use the system's profiler - Instruments,
+// perf, simpleperf - which needs nothing from the program.)
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <string>
+using DWORD64 = uint64_t;
+class SampleProfiler
+{
+public:
+	bool stacks = false;
+	std::function<std::string(DWORD64)> name_unknown;
+	void start() { std::fprintf(stderr, "PROFILE: the sampling profiler is Windows only%c", 10); }
+	void stop_and_report(int = 40, FILE * = stderr) {}
+};
+#else
+
 #include <windows.h>
 #include <dbghelp.h>
 
@@ -154,3 +172,4 @@ private:
 	std::vector<DWORD64> m_callers;   // (per sample: the return addresses from the innermost out, then 0)
 	static constexpr int kDepth = 48;
 };
+#endif

@@ -26,16 +26,9 @@ namespace mvd {
 class rgbaint_t
 {
 public:
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && (_M_IX86_FP >= 2))
+	// (MAME's x64 values on every processor: the filter is the x64 one everywhere, video/bilinear_exact.h)
 	static inline constexpr unsigned FILTER_SHIFT_INNER = 0;
 	static inline constexpr unsigned FILTER_SHIFT_OUTER = 1;
-#elif defined(__ARM_NEON)
-	static inline constexpr unsigned FILTER_SHIFT_INNER = 0;
-	static inline constexpr unsigned FILTER_SHIFT_OUTER = 0;
-#else
-	static inline constexpr unsigned FILTER_SHIFT_INNER = 1;
-	static inline constexpr unsigned FILTER_SHIFT_OUTER = 0;
-#endif
 
 	rgbaint_t() = default;
 	explicit rgbaint_t(u32 rgba) { set(rgba); }

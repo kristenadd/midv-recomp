@@ -14,10 +14,16 @@
 #include <utility>
 #include <vector>
 
+// the window a backend draws into: a Win32 window on Windows, the SDL window elsewhere
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+using NativeWindow = HWND;
+#else
+using NativeWindow = void *;
+#endif
 
 #include "bezel.h"
 
@@ -115,7 +121,7 @@ public:
 	virtual ~IVideoBackend() = default;
 
 	virtual const char *name() const = 0;
-	virtual bool init(HWND hwnd, const VideoOptions &opt, std::string &err) = 0;
+	virtual bool init(NativeWindow hwnd, const VideoOptions &opt, std::string &err) = 0;
 	virtual void shutdown() = 0;
 	virtual void resize(int width, int height) = 0;
 	virtual void set_options(const VideoOptions &opt) = 0;   // live changes (filtering, vsync, aspect)

@@ -4,18 +4,8 @@
 
 #include "../audio/dcs.h"
 
-#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-static inline void cpu_relax() { _mm_pause(); }
-#else
-static inline void cpu_relax() {}
-#endif
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
+#include "../platform/os.h"
+using os::cpu_relax;
 
 namespace {
 using clk = std::chrono::steady_clock;
@@ -88,7 +78,7 @@ double DcsWorker::take_busy_ms()
 void DcsWorker::run()
 {
 #ifdef _WIN32
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+	os::thread_raise_priority();
 #endif
 	int idle = 0;
 	for (;;)

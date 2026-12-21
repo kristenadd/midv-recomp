@@ -19,16 +19,18 @@ struct disasm_interface
 	virtual offs_t disassemble(std::ostream &stream, offs_t pc, const data_buffer &opcodes, const data_buffer &params) = 0;
 	static constexpr u32 step_over_extra(int n) { return u32(n) << 20; }
 };
-inline std::string string_format(const char *fmt, ...)
+// (MAME's are type safe: the disassembler hands them std::string for %s. Strings become their text here; passing the
+// object itself through "..." is undefined, and clang refuses it)
+template <typename T> inline decltype(auto) fmt_arg(const T &v) { return v; }
+inline const char *fmt_arg(const std::string &v) { return v.c_str(); }
+template <typename... A> inline std::string string_format(const char *fmt, const A &...a)
 {
 	char buf[256];
-	va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+	std::snprintf(buf, sizeof buf, fmt, fmt_arg(a)...);
 	return buf;
 }
-inline void stream_format(std::ostream &s, const char *fmt, ...)
+template <typename... A> inline void stream_format(std::ostream &s, const char *fmt, const A &...a)
 {
-	char buf[256];
-	va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
-	s << buf;
+	s << string_format(fmt, a...);
 }
 }

@@ -7,10 +7,7 @@
 #include <chrono>
 #include <cstring>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "sock.h"
 
 namespace {
 double now_seconds()
@@ -142,16 +139,7 @@ bool WaitRoom::join(const std::string &address, int port, const std::string &nam
 		{
 			prepare(s);
 			connect(s, res->ai_addr, int(res->ai_addrlen));
-			fd_set w, e;
-			FD_ZERO(&w); FD_SET(s, &w);
-			FD_ZERO(&e); FD_SET(s, &e);
-			timeval tv{3, 0};
-			code = WSAETIMEDOUT;
-			if (select(0, nullptr, &w, &e, &tv) >= 1)
-			{
-				if (FD_ISSET(s, &w)) { m_sock = uintptr_t(s); ok = true; }
-				else { int len = sizeof code; getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&code), &len); }
-			}
+			if (sock_connect_wait(s, 3000000, code)) { m_sock = uintptr_t(s); ok = true; }
 			if (!ok) closesocket(s);
 		}
 		freeaddrinfo(res);
@@ -239,7 +227,7 @@ void WaitRoom::poll()
 		{
 			char q[64];
 			sockaddr_in from{};
-			int flen = sizeof from;
+			socklen_t flen = sizeof from;
 			const int n = recvfrom(SOCKET(m_udp), q, sizeof q, 0, reinterpret_cast<sockaddr *>(&from), &flen);
 			if (n <= 0) break;
 			if (size_t(n) == std::strlen(room::kLanQuestion) && std::memcmp(q, room::kLanQuestion, size_t(n)) == 0)
@@ -251,7 +239,7 @@ void WaitRoom::poll()
 		for (;;)
 		{
 			sockaddr_in from{};
-			int flen = sizeof from;
+			socklen_t flen = sizeof from;
 			const SOCKET s = accept(SOCKET(m_listen), reinterpret_cast<sockaddr *>(&from), &flen);
 			if (s == INVALID_SOCKET) break;
 			prepare(s);
