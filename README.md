@@ -204,6 +204,23 @@ So far the picture is the boards' software renderers (MAME's pixels); the OpenGL
 online play are still Windows only. All floating point is compiled without fused multiply-add (`-ffp-contract=off`):
 an ARM64 build and an x86-64 build give the same pictures and sound, bit for bit.
 
+### Android (the Arcade1Up cabinet)
+
+Cruis'n USA and Cruis'n World as two APKs for 32-bit ARM (`armeabi-v7a`), aimed at the Arcade1Up Ridge Racer cabinet
+(four Cortex-A53s, 32-bit Android 10): both hold full speed there in a race. The recompiler runs on the Mac and the
+NDK compiles the games' programs for the cabinet; the machine spreads over the cores (main CPU, rasteriser and sound
+CPU each on a core of their own; the picture's palette on the GPU), with the same pictures and sound as everywhere.
+
+```
+pc/ports/android/build.sh                                   # roms/ by default; writes pc/build-android/CruisnUSA.apk, CruisnWorld.apk
+adb install -r pc/build-android/CruisnUSA.apk
+adb push roms/crusnusa.zip /storage/<card>/Android/data/com.kaddington.midvrecomp.usa/files/
+adb shell am start -n com.kaddington.midvrecomp.usa/com.kaddington.midvrecomp.MidvActivity
+```
+
+On the cabinet the game reads the wheel, the pedals (their travel learned) and the buttons itself: START, LIVE a coin,
+VIEW the next view, the shifter the gears; START + LIVE held quits, VIEW + LIVE held is the TEST switch.
+
 The Windows program lives in [`pc/`](pc). [`original-source/`](original-source) is Cruis'n USA's original 1994 source
 code, unchanged - the reference for every patch. More: [how the recompilation works](pc/docs/RECOMPILATION.md),
 [state and open work](pc/docs/STATUS.md).

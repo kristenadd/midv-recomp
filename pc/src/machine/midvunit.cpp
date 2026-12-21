@@ -16,6 +16,7 @@
 #include "cmos.h"
 #include "telemetry.h"
 #include "../perf.h"
+#include "raster_worker.h"
 
 #include "../platform/os.h"
 namespace {
@@ -170,6 +171,7 @@ MidVUnit::MidVUnit()
 MidVUnit::~MidVUnit()
 {
 	tween_twin_stop();   // (the twin's thread reads this machine's slots)
+	m_raster.reset();
 	m_dcs_worker.reset();   // first: its last slices still deliver sound into members declared after it
 }
 
@@ -291,15 +293,23 @@ bool MidVUnit::load_roms(const std::string &zip_path, const std::string &version
 	m_dcs = std::make_unique<Dcs1>(reinterpret_cast<const uint16_t *>(sound_rom.data()), sound_rom.size() / 2);
 	m_dcs->on_audio = [this](const int16_t *b, int n, double r) {
 		if (!m_dcs_worker) { if (on_audio) on_audio(b, n, r); return; }
+		std::unique_lock<std::mutex> lk(m_aud_mx, std::defer_lock);
+		if (dcs_thread == 3) lk.lock();   // (a frame behind: the main thread takes the sound while the worker makes more)
 		m_aud_pcm.insert(m_aud_pcm.end(), b, b + n);   // worker thread (or the main thread while the worker is drained)
 		m_aud_ev.push_back({n, r, -1});
 	};
 	m_dcs->on_audio_enable = [this](bool e) {
 		if (!m_dcs_worker) { if (on_audio_enable) on_audio_enable(e); return; }
+		std::unique_lock<std::mutex> lk(m_aud_mx, std::defer_lock);
+		if (dcs_thread == 3) lk.lock();
 		m_aud_ev.push_back({0, 0.0, e ? 1 : 0});
 	};
 	on_sound_data = [this](uint8_t d) { dcs_write(d); };
-	on_dcs_reset = [this](int st) { dcs_direct(); m_dcs->reset_w(st); };
+	on_dcs_reset = [this](int st) {
+		// (the game sets the line every frame: a frame behind it is an event in the worker's order, DcsWorker::run_item)
+		if (dcs_pipelined()) { m_dcs_worker->reset_line(st); return; }
+		dcs_direct(); m_dcs->reset_w(st);
+	};
 	return true;
 }
 
@@ -422,6 +432,7 @@ std::vector<std::vector<uint32_t>> MidVUnit::patch_images() const
 
 void MidVUnit::reset()
 {
+	raster_sync();
 	if (m_twin) tween_free_slot(-1);   // (the twin's thread reads the slots this resets)
 	if (m_world && m_world_dd_table_words && m_world_dd_table_start + m_world_dd_table_words <= m_rom.size())
 	{
@@ -517,7 +528,7 @@ void MidVUnit::reset()
 		m_dcs->reset_w(0);
 		m_dcs->reset_w(1);
 		const bool want = dcs_thread > 0 || (dcs_thread < 0 && DcsWorker::worthwhile());
-		if (want && !m_dcs_worker) m_dcs_worker = std::make_unique<DcsWorker>(*m_dcs);
+		if (want && !m_dcs_worker) { m_dcs_worker = std::make_unique<DcsWorker>(*m_dcs, dcs_core); m_dcs_worker->steal_awake = dcs_thread != 2; }
 		if (!want && m_dcs_worker) { dcs_end_frame(); m_dcs_worker.reset(); }
 	}
 	m_wheel_board_output = 0;
@@ -1114,6 +1125,7 @@ void MidVUnit::sync_dcs()
 		return;
 	double delta = double(now - m_dcs_synced) * (Dcs1::ADSP_CLOCK / double(CPU_HZ));
 	m_dcs_synced = now;
+	if (dcs_pipelined()) { m_dcs_worker->advance_delta(delta); return; }   // (the worker keeps `ahead`: DcsWorker::run_item)
 	double use = std::max(0.0, delta - m_dcs_ahead);
 	m_dcs_ahead = std::max(0.0, m_dcs_ahead - delta);
 	if (use <= 0)
@@ -1132,21 +1144,35 @@ void MidVUnit::dcs_end_frame()
 {
 	if (!m_dcs_worker)
 		return;
-	m_dcs_worker->drain();
+	// (a frame behind: what the worker has made so far; the rest comes with the next frame - the DSP's work overlaps the
+	//  main CPU's then. Its slices and the commands still reach it in the same order: the sound is the same.)
+	dcs_deliver(!dcs_pipelined());
+}
+
+void MidVUnit::dcs_deliver(bool drain)
+{
+	if (!m_dcs_worker)
+		return;
+	if (drain) m_dcs_worker->drain();
 	perf_dcs_ms += m_dcs_worker->take_busy_ms();
+	{
+		std::lock_guard<std::mutex> g(m_aud_mx);
+		m_aud_ev_out.swap(m_aud_ev);
+		m_aud_pcm_out.swap(m_aud_pcm);
+	}
 	size_t off = 0;
-	for (const AudioEvent &e : m_aud_ev)
+	for (const AudioEvent &e : m_aud_ev_out)
 	{
 		if (e.enable < 0)
 		{
-			if (on_audio) on_audio(m_aud_pcm.data() + off, e.count, e.rate);
+			if (on_audio) on_audio(m_aud_pcm_out.data() + off, e.count, e.rate);
 			off += size_t(e.count);
 		}
 		else if (on_audio_enable)
 			on_audio_enable(e.enable != 0);
 	}
-	m_aud_ev.clear();
-	m_aud_pcm.clear();
+	m_aud_ev_out.clear();
+	m_aud_pcm_out.clear();
 }
 
 // host -> DCS command byte: make sure the previous byte was consumed first (real hardware
@@ -1156,6 +1182,7 @@ void MidVUnit::dcs_write(uint8_t d)
 	if (!m_dcs)
 		return;
 	sync_dcs();
+	if (dcs_pipelined()) { m_dcs_worker->write(d); return; }   // (in order after the slices: DcsWorker::run_item)
 	dcs_direct();   // the latch state below must include every slice queued so far
 	for (int guard = 0; m_dcs->input_full() && guard < 100; guard++)
 	{
@@ -1234,11 +1261,13 @@ uint32_t MidVUnit::bus_read(offs_t addr)
 {
 	if (addr >= 0x900000 && addr < 0x980000)
 	{
+		raster_sync();
 		stat_vram_reads++;
 		return m_videoram[addr - 0x900000];
 	}
 	if (addr >= 0xa00000 && addr < 0xc00000)
 	{
+		raster_sync();
 		size_t o = size_t(addr - 0xa00000) * 2;
 		return (uint32_t(m_textureram[o + 1]) << 8) | m_textureram[o];
 	}
@@ -1273,6 +1302,7 @@ void MidVUnit::bus_write(offs_t addr, uint32_t data)
 	}
 	if (addr >= 0x900000 && addr < 0x980000)
 	{
+		raster_sync();
 		stat_vram_writes++;
 		m_videoram[addr - 0x900000] = uint16_t(data);
 		if (m_gpu)
@@ -1289,6 +1319,7 @@ void MidVUnit::bus_write(offs_t addr, uint32_t data)
 	}
 	if (addr >= 0xa00000 && addr < 0xc00000)
 	{
+		raster_sync();
 		stat_tex_writes++;
 		size_t o = size_t(addr - 0xa00000) * 2;
 		if (m_world && world_hold_track_textures && sel_hold(o, data)) return;
@@ -1712,7 +1743,10 @@ void MidVUnit::dma_trigger()
 	}
 	if (texrepl.exporting() && m_world && m_bd_lo && m_cpu->pc() >= m_bd_lo && m_cpu->pc() < m_bd_hi) export_panorama(q);
 	if (!skip_raster)
-		draw_quad(q);
+	{
+		if (m_raster) { RasterCmd c; c.kind = RasterCmd::Quad; c.q = q; m_raster->push(c); }
+		else draw_quad(q);
+	}
 	quads_last_frame++;
 	m_dma_data_index = 0;
 }
@@ -1745,6 +1779,7 @@ bool MidVUnit::sel_hold(size_t o, uint32_t data)
 
 void MidVUnit::sel_release()
 {
+	raster_sync();
 	if (m_sel_held.empty()) return;
 	if (m_gpu && (!m_gseg.empty())) gpu_flush_quads();
 	for (const auto &h : m_sel_held)
@@ -2162,6 +2197,7 @@ void MidVUnit::sky_join(int base, uint32_t pix)
 
 void MidVUnit::sky_cleanup(const VQuad &q)
 {
+	raster_sync();
 	const uint16_t *d = q.dma;
 	if ((d[0] & 0x300) != 0x100 || (d[0] & 0x2c00) != 0 || !world_shown()) return;   // textured, opaque, not dithered
 	int minx = 32767, maxx = -32768, miny = 32767, maxy = -32768, minu = 255, maxu = 0, minv = 255, maxv = 0;
@@ -2367,6 +2403,7 @@ void MidVUnit::configure_screen()
 	auto pmod = [](int a, int n) { return ((a % n) + n) % n; };
 	int max_x = pmod(r6 + r2 - r5, r6);
 	int max_y = pmod(r11 + r7 - r10, r11);
+	raster_sync();   // (the clip of the polygons still queued)
 	m_htotal = r6;
 	m_vtotal = r11;
 	m_vis_w = std::min(max_x + 1, 512);
@@ -2389,6 +2426,19 @@ void MidVUnit::update_screen_rows(int from, int to, int page)
 {
 	from = std::max(from, 0);
 	to = std::min(to, m_vis_h - 1);
+	m_video_changed = true;
+	if (m_raster)
+	{
+		// (after the polygons queued before it, on the rasteriser's thread)
+		RasterCmd c; c.kind = RasterCmd::Rows; c.from = int16_t(from); c.to = int16_t(to); c.page = uint8_t(page);
+		m_raster->push(c);
+		return;
+	}
+	copy_screen_rows(from, to, page);
+}
+
+void MidVUnit::copy_screen_rows(int from, int to, int page)
+{
 	const uint16_t *base = &m_videoram[page ? 0x40000 : 0];
 	for (int y = from; y <= to; y++)
 	{
@@ -2397,7 +2447,6 @@ void MidVUnit::update_screen_rows(int from, int to, int page)
 		for (int x = 0; x < m_vis_w; x++)
 			dst[x] = src[x] & 0x7fff;
 	}
-	m_video_changed = true;
 }
 
 void MidVUnit::page_control_write(uint32_t data)
@@ -2644,6 +2693,24 @@ void MidVUnit::draw_quad(const VQuad &q)
 			dudx *= 2;
 			dvdx *= 2;
 		}
+		// (the three modes as loops of their own, without the debugging pixel's test: the loop below is the reference and
+		//  runs only on the row of that pixel. The inner loop was a seventh of the time on the cabinet's Cortex-A53.)
+		if (y != dbg_py)
+		{
+			auto span = [&](auto put) {
+				for (int x = startx; x < stopx; x += xstep)
+				{
+					const uint32_t ti = uint32_t(((v >> 8) & 0xff00) + (u >> 16));
+					put(row[x], ti <= tmax ? texbase[ti] : uint8_t(0));
+					u += dudx;
+					v += dvdx;
+				}
+			};
+			if (mode == 0x000) span([&](uint16_t &px, uint8_t pix) { px = uint16_t(pixdata + pix); });
+			else if (mode == 0x800) span([&](uint16_t &px, uint8_t pix) { if (pix != 0) px = uint16_t(pixdata + pix); });
+			else span([&](uint16_t &px, uint8_t pix) { if (pix != 0) px = uint16_t(pixdata); });
+			return;
+		}
 		for (int x = startx; x < stopx; x += xstep)
 		{
 			uint32_t ti = uint32_t(((v >> 8) & 0xff00) + (u >> 16));
@@ -2718,8 +2785,39 @@ void MidVUnit::replay_frame_end()
 	}
 }
 
+void MidVUnit::raster_sync() { if (m_raster) m_raster->sync(); }
+void MidVUnit::frame_sync()
+{
+	raster_sync();
+	if (dcs_pipelined()) dcs_deliver(true);   // (the sound CPU caught up: all of the frame's sound handed on)
+}
+
+void MidVUnit::raster_run(const RasterCmd &c)
+{
+	if (c.kind == RasterCmd::Quad) draw_quad(c.q);
+	else if (c.kind == RasterCmd::Pin) os::pin_thread_to_core(c.page);
+	else if (c.kind == RasterCmd::Rows) copy_screen_rows(c.from, c.to, c.page);
+	else
+	{
+		// the frame's end: the palette as it was then (the snapshot), the picture handed on
+		const uint32_t *pal = m_pal_snap[c.page & 1].data();
+		for (int y = 0; y < (palette_on_display ? 0 : m_vis_h); y++)
+		{
+			uint32_t *row = &m_frame[size_t(y) * FRAME_STRIDE];
+			for (int x = 0; x < m_vis_w; x++)
+				row[x] = pal[row[x] & 0x7fff];
+		}
+		if (on_frame_ready) on_frame_ready(m_frame.data(), m_vis_w, m_vis_h, pal);
+	}
+}
+
 bool MidVUnit::run_frame()
 {
+	if (raster_thread && !m_raster && !m_gpu)
+	{
+		m_raster = std::make_unique<RasterWorker>([this](const RasterCmd &c) { raster_run(c); });
+		if (raster_core >= 0) { RasterCmd pin; pin.kind = RasterCmd::Pin; pin.page = uint8_t(raster_core); m_raster->push(pin); }
+	}
 	if (m_cpu->crashed)
 	{
 		// the program left its code (see tms320c3x_device::crashed): the board resets, as the cabinet's watchdog makes it
@@ -2944,8 +3042,19 @@ bool MidVUnit::run_frame()
 	m_frame_count++;
 	dcs_end_frame();
 
+	if (m_raster)
+	{
+		// (the rasteriser's thread finishes the picture: the palette as it is now, in one of two snapshots - so at most two
+		//  frames are in its queue)
+		const int k = int(m_frame_count & 1);
+		m_raster->wait_for(m_frame_end_at[k]);
+		m_pal_snap[k].assign(m_palette_rgb.begin(), m_palette_rgb.end());
+		RasterCmd c; c.kind = RasterCmd::FrameEnd; c.page = uint8_t(k);
+		m_frame_end_at[k] = m_raster->push(c);
+		return m_video_changed;
+	}
 	// convert the indexed frame to RGB with the palette as it is at end of frame
-	for (int y = 0; y < (m_gpu ? 0 : m_vis_h); y++)
+	for (int y = 0; y < (m_gpu || palette_on_display ? 0 : m_vis_h); y++)
 	{
 		uint32_t *row = &m_frame[size_t(y) * FRAME_STRIDE];
 		for (int x = 0; x < m_vis_w; x++)

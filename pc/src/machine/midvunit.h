@@ -100,6 +100,8 @@ template <class K, class V> struct IpMap
 };
 struct IpWay { float dx, dy, za, zb; };   // the way a corner came and its depth before and now (0: not known)
 
+class RasterWorker;
+
 class MidVUnit
 {
 public:
@@ -337,7 +339,8 @@ public:
 	void poly_stat(const VQuad &q);
 	void poly_frame_end();
 	uint64_t page_flips = 0;               // displayed page changes = new pictures shown (game frame rate)
-	int dcs_thread = 0;                    // sound DSP on its own thread: -1 auto (4+ hardware threads), 0 off, 1 on
+	int dcs_thread = 0;                    // sound DSP on its own thread: -1 auto (4+ hardware threads), 0 off, 1 on, 2 on and left to its thread (DcsWorker::steal_awake off),
+	                                       // 3 on and a frame behind (no wait for it at a frame's end; its sound handed on as it comes - slow cores: the Android program)
 	bool intro_long_window = true;         // the longer active window also while the car drives out of the garage (see run_frame)
 	uint32_t m_moveloop_pc = ~0u;          // ...INTRO.ASM MOVELOOP, where that drive begins
 	bool m_intro_target = false;           // ...and its target has been taken (the drive is on)
@@ -450,6 +453,20 @@ public:
 	Dcs1 *dcs() { return m_dcs.get(); }
 	const uint8_t *texture_ram() const { return m_textureram.data(); }
 	const uint32_t *palette_rgb() const { return m_palette_rgb.data(); }
+	// The frame left as palette indices (bits 0-14 of each pixel) for the display to look up with palette_rgb() - on the
+	// GPU, say (the Android program). Off: frame_rgba() is 0x00RRGGBB at the end of run_frame.
+	bool palette_on_display = false;
+	// The software rasteriser on a thread of its own (machine/raster_worker.h): the same pixels, the main CPU's thread
+	// freed of the drawing. Set before the first frame; without a GPU backend only.
+	bool raster_thread = false;
+	// the cores the rasteriser's and the sound CPU's threads are kept on (-1: wherever the system puts them)
+	int raster_core = -1, dcs_core = -1;
+	// (raster_thread) the frame's picture is finished by the rasteriser's thread after run_frame returns: frame_sync()
+	// waits for it (then frame_rgba() is the frame's, as without the thread). on_frame_ready, if set, is called on that
+	// thread with each finished picture: the frame (stride FRAME_STRIDE; palette indices with palette_on_display,
+	// 0x00RRGGBB otherwise), its size and the palette it was shown with - copy what is needed before returning.
+	void frame_sync();
+	std::function<void(const uint32_t *frame, int w, int h, const uint32_t *palette)> on_frame_ready;
 	const uint16_t *video_ram() const { return m_videoram.data(); }
 
 private:
@@ -918,6 +935,16 @@ private:
 	struct AudioEvent { int count; double rate; int enable; };   // enable: -1 = `count` samples, 0/1 = on_audio_enable
 	std::vector<AudioEvent> m_aud_ev;
 	std::vector<int16_t> m_aud_pcm;
+	// (dcs_thread 3, the sound CPU a frame behind: no drain at the end of the frame - the worker runs a frame's slices
+	//  while the main CPU runs the next; the sound it made so far is taken under this lock)
+	std::mutex m_aud_mx;
+	std::vector<AudioEvent> m_aud_ev_out;
+	std::vector<int16_t> m_aud_pcm_out;
+	bool dcs_pipelined() const { return m_dcs_worker && dcs_thread == 3; }
+public:
+	const DcsWorker *dcs_worker_debug() const { return m_dcs_worker.get(); }
+private:
+	void dcs_deliver(bool drain);
 
 	std::vector<uint32_t> m_code_orig;      // pristine first 128K words of the ROM (patches are applied to m_rom at reset)
 	size_t m_world_dd_table_start = 0, m_world_dd_table_words = 0; // World-only extended projection table to clear on reset
@@ -984,4 +1011,11 @@ private:
 	// comm (link) stub
 	uint8_t  m_comm_flags = 0;
 	uint16_t m_comm_data = 0;
+	// (last: destroyed first, while the video RAM it draws into is still there)
+	std::unique_ptr<RasterWorker> m_raster;
+	void raster_sync();
+	void raster_run(const struct RasterCmd &c);   // (on the rasteriser's thread)
+	void copy_screen_rows(int from, int to, int page);
+	std::vector<uint32_t> m_pal_snap[2];          // the palette at the end of the last two frames (raster_thread)
+	uint32_t m_frame_end_at[2] = {0, 0};          // ...and their FrameEnd commands' place in the queue
 };

@@ -14,6 +14,7 @@
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,6 +50,7 @@ void *lib_symbol(void *lib, const char *name) { return reinterpret_cast<void *>(
 void lib_close(void *lib) { if (lib) FreeLibrary(static_cast<HMODULE>(lib)); }
 
 void thread_raise_priority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
+bool pin_thread_to_core(int) { return false; }
 void timer_resolution_fine() { timeBeginPeriod(1); }
 void sleep_ms(unsigned ms) { Sleep(ms); }
 
@@ -104,6 +106,19 @@ void thread_raise_priority()
 }
 void timer_resolution_fine() {}
 void sleep_ms(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+bool pin_thread_to_core(int core)
+{
+#if defined(__linux__)
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	CPU_SET(core, &set);
+	return sched_setaffinity(0, sizeof(set), &set) == 0;   // (0: the calling thread)
+#else
+	(void)core;
+	return false;
+#endif
+}
 
 LocalTime local_time()
 {

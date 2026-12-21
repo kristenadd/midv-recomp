@@ -39,6 +39,13 @@
 #endif
 
 namespace {
+// the block's words against program RAM: a few words each time a block is entered (an inline loop - the library call
+// was a twelfth of the time on the cabinet's Cortex-A53)
+inline bool adsp_words_changed(const uint32_t *a, const uint32_t *b, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) if (a[i] != b[i]) return true;
+	return false;
+}
 struct AEmit
 {
 	uint8_t *p;
@@ -128,6 +135,7 @@ uint32_t adsp21xx_device::jit_compile(uint32_t pc, bool single)
 		if (top == 0x03 || top == 0x0a || top == 0x0b || (top >= 0x18 && top <= 0x1f) || (top == 0x02 && BIT(op, 15))) break;
 	}
 	blk.count = uint16_t(n);
+	blk.one_page = n > 0 && (pc >> PAGE_SHIFT) == ((pc + uint32_t(n) - 1) >> PAGE_SHIFT);   // (pgm_gen_on: one count to compare)
 	// blocks made before do not test for that end: all of them are made again (a few times while the program starts)
 	if (new_loop_end && m_jit_blocks.size() > 1) jit_flush();
 	for (int k = 0; k < n; k++) if (m_jit_loopend[(pc + uint32_t(k)) & 0x3fff]) blk.loopmask |= 1u << k;
@@ -576,7 +584,7 @@ void adsp21xx_device::run_translated()
 				m_collect_left = 0;
 				if (!m_jit_mem && jit_compile(m_pc, false) == kJitNone && !m_jit_mem) return;
 				uint32_t *slot = &m_jit_index[0][m_pc];
-				if (*slot != 0 && *slot != kJitNone && std::memcmp(m_jit_blocks[*slot].source, m_jit_blocks[*slot].words, size_t(m_jit_blocks[*slot].count) * sizeof(uint32_t)) != 0) *slot = 0;
+				if (*slot != 0 && *slot != kJitNone && adsp_words_changed(m_jit_blocks[*slot].source, m_jit_blocks[*slot].words, m_jit_blocks[*slot].count)) *slot = 0;
 				if (*slot == 0) *slot = jit_compile(m_pc, false);
 				if (*slot != kJitNone) { m_collect_next = m_pc + 1; m_collect_left = m_jit_blocks[*slot].count - 1u; }
 			}
@@ -601,11 +609,16 @@ void adsp21xx_device::run_translated()
 			}
 			if (*slot != kJitNone)
 			{
-				const JitBlock *b = &m_jit_blocks[*slot];
-				if (std::memcmp(b->source, b->words, size_t(b->count) * sizeof(uint32_t)) != 0)
+				JitBlock *b = &m_jit_blocks[*slot];
+				// (pgm_gen_on: compared only when its page was written since the last comparison)
+				if (!(pgm_gen_on && b->one_page && b->gen == m_pgen[b->pc >> PAGE_SHIFT]))
 				{
-					*slot = 0;   // program RAM has changed there: translated again
-					continue;
+					if (adsp_words_changed(b->source, b->words, b->count))
+					{
+						*slot = 0;   // program RAM has changed there: translated again
+						continue;
+					}
+					if (pgm_gen_on && b->one_page) b->gen = m_pgen[b->pc >> PAGE_SHIFT];
 				}
 				m_jit_break = 0;
 				if (b->rpart) b->rpart(this, b->rfrom, b->rto);

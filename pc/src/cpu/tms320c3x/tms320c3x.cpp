@@ -365,10 +365,13 @@ int tms320c3x_device::run(int cycles)
 			continue;
 		}
 
-		if (hook_filter[m_pc & kHookMask])
+		if (const uint8_t hf = hook_filter[m_pc & kHookMask])
 		{
+			// (the filter names the hook, unless two share the address's low bits: searched then. The search for every
+			// address the filter let through was a twelfth of the time on the cabinet's Cortex-A53.)
 			int hit = -1;
-			for (int h = 0; h < kHooks && hit < 0; h++) if (m_pc == hook_pc[h]) hit = h;
+			if (hf != kHookMany) { if (hook_pc[hf - 1] == m_pc) hit = hf - 1; }
+			else for (int h = 0; h < kHooks && hit < 0; h++) if (m_pc == hook_pc[h]) hit = h;
 			// (a hand-written routine at this address, or the machine's hook)
 			if (hit >= 0 && native_kind[hit]) { if (native_run(native_kind[hit])) continue; }
 			else if (hit >= 0 && on_hook && on_hook()) continue;
@@ -473,7 +476,7 @@ int tms320c3x_device::run(int cycles)
 					}
 					if (jit_stats) { jit_insts_run += b->count; jit_calls_run += b->calls; if (!b->rfn && !b->rpart) { jit_translated_run++; jit_translated_insts += b->count; if (recomp_missed) recomp_missed->push_back(b->pc | 0x40000000u); } }
 					if (b->rfn) { for (void *f = b->rfn(this); f; f = reinterpret_cast<C3xRecompFn>(f)(this)) {} }
-					else if (b->rpart) b->rpart(this, b->rfrom, b->rto);
+					else if (b->rpart) { recomp_part_runs++; if (IREG(TMR_ST) & RMFLAG) recomp_rep_part_runs++; b->rpart(this, b->rfrom, b->rto); }
 					else b->code(this);
 					if (m_icount <= 0 || (IREG(TMR_ST) & RMFLAG) || m_is_lopower || m_pc > 0xffffff || hook_filter[m_pc & kHookMask]) break;
 					const uint32_t *t = m_jit_ipage[0][m_pc >> PAGE_SHIFT];

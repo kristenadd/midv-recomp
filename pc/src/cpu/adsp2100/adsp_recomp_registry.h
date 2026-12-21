@@ -9,6 +9,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "cpu/recomp_layout.h"
+
+// the members the recompiled blocks use (their places are the module's layout check, recomp_layout)
+#define ADSP_RC_LAYOUT(X) X(m_pc) X(m_ppc) X(m_loop) X(m_astat) X(m_idle) X(m_core) X(m_icount) X(m_condition_table) X(m_jit_break) \
+	X(m_bus) X(m_i) X(m_chip_type) X(on_sport_tx) X(on_sport_rx) X(on_timer_enable) X(m_jit_blocks) X(m_jit_loopend)
+
 class adsp21xx_device;
 template <unsigned> struct adsp_recomp_part;
 

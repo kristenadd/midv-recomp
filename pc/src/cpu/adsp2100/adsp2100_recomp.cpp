@@ -302,16 +302,43 @@ std::string adsp21xx_device::recomp_layout_text()
 	char buf[256];
 	std::string layout;
 #define RC_AT(m) std::snprintf(buf, sizeof(buf), "\tstatic_assert(offsetof(D, " #m ") == %zu, \"the core's layout: " #m "\");\n", offsetof(adsp21xx_device, m)); layout += buf;
-	RC_AT(m_pc) RC_AT(m_ppc) RC_AT(m_loop) RC_AT(m_astat) RC_AT(m_idle) RC_AT(m_core) RC_AT(m_icount) RC_AT(m_condition_table) RC_AT(m_jit_break)
-	RC_AT(m_bus) RC_AT(m_i) RC_AT(m_chip_type) RC_AT(on_sport_tx) RC_AT(on_sport_rx) RC_AT(on_timer_enable) RC_AT(m_jit_blocks) RC_AT(m_jit_loopend)
+	ADSP_RC_LAYOUT(RC_AT)
 #undef RC_AT
 	return layout;
 }
 
 uint32_t adsp21xx_device::recomp_layout()
 {
-	return hash32(recomp_layout_text() + std::to_string(sizeof(adsp21xx_device)));
+	uint32_t h = rc_layout::kSeed;
+#define RC_AT(m) h = rc_layout::mix(h, uint32_t(offsetof(adsp21xx_device, m)));
+	ADSP_RC_LAYOUT(RC_AT)
+#undef RC_AT
+	return rc_layout::mix(h, uint32_t(sizeof(adsp21xx_device)));
 }
+
+// The layout function a generated file holds: the module computes the number itself, with its own compiler (see
+// cpu/recomp_layout.h); a module generated on another machine than the one it is compiled for still fits.
+static std::string rc_layout_function(const char *const *members, size_t n)
+{
+	std::string o = "\tstatic uint32_t layout()\n\t{\n\t\tuint32_t h = rc_layout::kSeed;\n";
+	for (size_t i = 0; i < n; i++) o += std::string("\t\th = rc_layout::mix(h, uint32_t(offsetof(D, ") + members[i] + ")));\n";
+	return o + "\t\treturn rc_layout::mix(h, uint32_t(sizeof(D)));\n\t}\n";
+}
+// what the generated files say about the program's std::function (the copy of the core keeps the program's as storage):
+// on Windows the program's sizes as numbers (the program is MSVC's, the module Zig's); elsewhere the module's compiler
+// is the program's, and the target's own sizes are right on any machine the files are made on
+static std::string rc_function_defines(size_t size, size_t align)
+{
+#ifdef _WIN32
+	char buf[160];
+	std::snprintf(buf, sizeof(buf), "#define CRUISN_RC_COPY\n#define CRUISN_RC_FUNCTION_SIZE %zu\n#define CRUISN_RC_FUNCTION_ALIGN %zu\n", size, align);
+	return buf;
+#else
+	(void)size; (void)align;
+	return "#include <functional>\n#define CRUISN_RC_COPY\n#define CRUISN_RC_FUNCTION_SIZE sizeof(std::function<void()>)\n#define CRUISN_RC_FUNCTION_ALIGN alignof(std::function<void()>)\n";
+#endif
+}
+
 
 // The code the run did not reach. The translator makes a block of the sound program when it is first run, so the
 // recompiler had only what its run played: the sounds of one race. Every other sound's code was translated when it was
@@ -496,10 +523,20 @@ bool adsp21xx_device::recomp_write(const char *path, const char *name, int parts
 	const std::string id = ident(name);
 	// (the copy's layout must be this program's: see tms320c3x_recomp.cpp)
 	char buf[256];
-	std::snprintf(buf, sizeof(buf), "#define CRUISN_RC_COPY\n#define CRUISN_RC_FUNCTION_SIZE %zu\n#define CRUISN_RC_FUNCTION_ALIGN %zu\n",
-	              sizeof(on_sport_tx), alignof(decltype(on_sport_tx)));
-	const std::string defines = buf;
-	const std::string layout = recomp_layout_text();
+	const std::string defines = rc_function_defines(sizeof(on_sport_tx), alignof(decltype(on_sport_tx)));
+	static const char *const kLayoutMembers[] = {
+#define RC_NAME(m) #m,
+		ADSP_RC_LAYOUT(RC_NAME)
+#undef RC_NAME
+	};
+#ifdef _WIN32
+	const std::string layout = recomp_layout_text() + rc_layout_function(kLayoutMembers, sizeof(kLayoutMembers) / sizeof(kLayoutMembers[0]));
+	char size_assert[96];
+	std::snprintf(size_assert, sizeof(size_assert), "\tstatic_assert(sizeof(D) == %zu, \"the core's layout\");\n", sizeof(adsp21xx_device));
+#else
+	const std::string layout = rc_layout_function(kLayoutMembers, sizeof(kLayoutMembers) / sizeof(kLayoutMembers[0]));
+	const char *const size_assert = "";
+#endif
 	const size_t per = (keys.size() + size_t(parts) - 1) / size_t(parts);
 	for (int part = 0; part < parts; part++)
 	{
@@ -520,8 +557,8 @@ bool adsp21xx_device::recomp_write(const char *path, const char *name, int parts
 			"#include \"cpu/adsp2100/adsp2100.cpp\"\n"
 			"#undef ADSP_RC_COPY\n"
 			"#undef adsp21xx_device\n\n"
-			"template <> struct adsp_recomp_part<0x%08Xu>\n{\n\tusing D = adsp_core_%08X;\n\tstatic_assert(sizeof(D) == %zu, \"the core's layout\");\n",
-			name, part + 1, parts, hi - lo, tag, defines.c_str(), tag, tag, tag, sizeof(adsp21xx_device));
+			"template <> struct adsp_recomp_part<0x%08Xu>\n{\n\tusing D = adsp_core_%08X;\n%s",
+			name, part + 1, parts, hi - lo, tag, defines.c_str(), tag, tag, tag, size_assert);
 		o += line;
 		o += layout;
 		std::vector<std::string> names;
@@ -548,7 +585,7 @@ bool adsp21xx_device::recomp_write(const char *path, const char *name, int parts
 			o += line;
 			at += keys[i].count;
 		}
-		std::snprintf(line, sizeof(line), "};\nAdspRecompSet kSet = {\"%s\", kBlocks, %zu, nullptr, 0x%08Xu};\n[[maybe_unused]] const int kRegistered = (adsp_recomp_register(&kSet), 0);\n}\n", name, hi - lo, recomp_layout());
+		std::snprintf(line, sizeof(line), "};\nAdspRecompSet kSet = {\"%s\", kBlocks, %zu, nullptr, P::layout()};\n[[maybe_unused]] const int kRegistered = (adsp_recomp_register(&kSet), 0);\n}\n", name, hi - lo);
 		o += line;
 		const std::string file = std::string(path) + "_" + std::to_string(part) + ".cpp";
 		std::string old;

@@ -119,11 +119,20 @@ public:
 	int native_install();
 	uint64_t native_hash(uint32_t at, uint32_t words);
 	static constexpr uint32_t kHookMask = 4095;
+	// per address's low bits: 0 no hook there, the hook's index + 1, or kHookMany when two hooks share them (then the
+	// table is searched). Anything but 0 is "maybe a hook" for the blocks (recompiled and translated).
+	static constexpr uint8_t kHookMany = 255;
 	uint8_t hook_filter[kHookMask + 1] = {};
 	void refresh_hooks()
 	{
+		static_assert(kHooks < kHookMany, "a hook's index + 1 fits beside kHookMany");
 		for (uint8_t &f : hook_filter) f = 0;
-		for (uint32_t h : hook_pc) if (h != ~0u) hook_filter[h & kHookMask] = 1;
+		for (int i = 0; i < kHooks; i++)
+			if (hook_pc[i] != ~0u)
+			{
+				uint8_t &f = hook_filter[hook_pc[i] & kHookMask];
+				f = f == 0 ? uint8_t(i + 1) : kHookMany;
+			}
 		m_jit_flush = true;   // native blocks end before a hooked address
 		m_jit_ahead_due = true;   // ...and the program is in memory now: translate it ahead (jit_precompile)
 	}
@@ -175,6 +184,7 @@ public:
 	uint32_t recomp_late_pcs = 0;
 	uint64_t recomp_late = 0;   // blocks the translator made while the program ran, for want of a recompiled one (not the search ahead's)
 	uint64_t jit_translated_run = 0, jit_translated_insts = 0;   // (jit_stats) blocks the run loop entered that are the translator's, not the recompiled program's, and their instructions
+	uint64_t recomp_part_runs = 0, recomp_rep_part_runs = 0;   // (statistics) runs of a part of a recompiled block, of them in repeat mode
 	uint64_t recomp_parts = 0;   // ...and the runs of a recompiled block's instructions taken (one-step blocks, the rest of a block, cut blocks)
 	std::vector<uint32_t> *recomp_missed = nullptr;   // (development) the addresses of blocks in the program RAM the recompiled program had none for (bit 31: a one-step block), and with bit 30 each entry of the run loop into one of them (jit_stats)
 	// The recompiler's side (the headless tool, tools/recomp): every block made while the program runs is kept, and

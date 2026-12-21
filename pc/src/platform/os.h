@@ -31,6 +31,10 @@ void lib_close(void *lib);
 // the calling thread made one the system prefers (the sound board's worker)
 void thread_raise_priority();
 
+// the calling thread kept on one core (Linux and Android: the cabinet's busy threads each on a core of their own, as
+// Keisho runs there); false where the system does not offer it or refuses
+bool pin_thread_to_core(int core);
+
 // the shortest wait the system can do, made as short as it goes (Windows: 1 ms timer resolution; elsewhere nothing to do)
 void timer_resolution_fine();
 

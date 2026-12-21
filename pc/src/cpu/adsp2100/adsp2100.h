@@ -68,6 +68,15 @@ public:
 	uint32_t *jit_break_ptr() { return &m_jit_break; }   // (the scheduler's abort: 2, see m_jit_break)
 	void load_boot_data(uint8_t *srcdata, uint32_t *dstdata);
 
+	// Program RAM's pages, each with a count of the writes to it: a block is compared with memory only when its page was
+	// written since it was last compared (the comparison at every entry was a tenth of the main thread's time on the
+	// cabinet's Cortex-A53). pgm_gen_on: the board tells of every write it makes to program RAM itself (pgm_written) -
+	// the CPU's own and the boot loader's are counted here; a page that several page numbers show (a mirror) counts for
+	// all of them. Off: every entry compares, as before.
+	bool pgm_gen_on = false;
+	void pgm_written(uint32_t addr);   // a write to program address `addr`
+	void pgm_written_all();
+
 	uint32_t get_ibase(int index) const { return m_base[index]; }
 	uint32_t ireg(int i) const { return m_i[i]; }
 	void     set_ireg(int i, uint32_t v) { m_i[i] = v; }
@@ -191,7 +200,12 @@ protected:
 		void (*rpart)(adsp21xx_device *, int, int) = nullptr;   // a run of a recompiled block's instructions instead of `code`: rfrom .. rto (recomp_find_part)
 		uint8_t rfrom = 0, rto = 0;
 		uint32_t words[kJitMax] = {};                     // ...and what they were when the block was made
+		uint32_t gen = 0;                                 // (pgm_gen_on) its page's write count when it was last compared
+		uint8_t one_page = 0;                             // ...when it lies in one page (otherwise always compared)
 	};
+	uint32_t m_pgen[PAGE_COUNT];                            // (pgm_gen_on) writes to each program page, from 1
+	uint64_t m_palias[PAGE_COUNT] = {};                     // the page numbers that show the same memory as each one
+	uint32_t *m_palias_of[PAGE_COUNT] = {};                 // (the pages' pointers the aliases were found for)
 	CRUISN_VECTOR(JitBlock) m_jit_blocks;
 	CRUISN_VECTOR(uint32_t) m_jit_index[2];                 // address -> block (0 not translated yet): [0] blocks, [1] one-step blocks
 	CRUISN_VECTOR(uint8_t) m_jit_loopend;                   // addresses a DO UNTIL instruction names as its loop's end

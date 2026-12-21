@@ -16,6 +16,7 @@
 #include <cmath>
 #include <sstream>
 #include "profiler.h"
+#include "platform/os.h"
 #include "machine/midvunit.h"
 #include "machine/telemetry.h"
 #include "machine/offroad_pilot.h"
@@ -243,6 +244,16 @@ int main(int argc, char **argv)
 	}
 	m.native_rate_census = getenv("NRCENSUS") != nullptr;
 	if (const char *dt = getenv("DCSTHREAD")) m.dcs_thread = atoi(dt);
+	if (getenv("PALDISPLAY")) m.palette_on_display = true;
+	if (const char *pin = getenv("PIN"))
+	{
+		// PIN=<main>,<rasteriser>,<sound CPU>: the threads' cores (Android / Linux)
+		int a = -1, b = -1, c = -1;
+		std::sscanf(pin, "%d,%d,%d", &a, &b, &c);
+		if (a >= 0) fprintf(stderr, "main thread on core %d: %s%c", a, os::pin_thread_to_core(a) ? "yes" : "refused", 10);
+		m.raster_core = b; m.dcs_core = c;
+	}
+	if (getenv("RASTERTHREAD")) m.raster_thread = atoi(getenv("RASTERTHREAD")) != 0;   // RASTERTHREAD=1: the rasteriser on its own thread (raster_worker.h)   // PALDISPLAY=1: the frame left as palette indices, as the Android program has it (timing tests)
 	if (m.is_world() && m.steady_cadence != 3) m.steady_cadence = 0;
 	if (m.is_offroad() && m.steady_cadence != 3) m.steady_cadence = 0;   // (Off Road Challenge: the machine as it is, or the native schedule)   // (USA's steady cadence reads USA addresses; the native schedule knows both games)
 	m.fixed_clock = getenv("REALCLOCK") == nullptr;   // test runs repeat exactly (REALCLOCK=1: the host's time, as in the game)
@@ -625,6 +636,30 @@ int main(int argc, char **argv)
 			if (const char *sm = getenv("SLOWMS"); sm && ms > atof(sm)) fprintf(stderr, "SLOW f%d %.2f ms%c", f, ms, 10);   // (SLOWMS=<ms>: each frame that took longer)
 			if (f % 600 == 599) { fprintf(stderr, "PACE f%d worst %.2f ms, %d frames > 6 ms%c", f, worst, slow, 10); worst = 0; slow = 0; }
 		}
+		else if (const char *ft = getenv("FRAMETIMES"))
+		{
+			// FRAMETIMES=<from frame>: the emulation's time per frame from then on, against the machine's frame time (the
+			// cabinet's budget): average, the slowest, and how many took longer than the budget, every 600 frames
+			const auto t0 = std::chrono::steady_clock::now();
+			m.run_frame();
+			if (f >= atoi(ft))
+			{
+				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), budget = 1000.0 / m.refresh_hz();
+				static double sum = 0, worst = 0; static int n = 0, over = 0;
+				sum += ms; n++; worst = std::max(worst, ms); over += ms > budget;
+				if (getenv("FRAMEHASH"))
+				{
+					m.frame_sync();   // (with RASTERTHREAD: the picture is finished on its thread)
+					// FRAMEHASH=1: a number made of each frame's picture (the comparison of two ways of drawing it)
+					uint64_t hv = 1469598103934665603ull;
+					for (int y = 0; y < m.screen_h(); y++) for (int x = 0; x < m.screen_w(); x++) { hv ^= m.frame_rgba()[y * MidVUnit::FRAME_STRIDE + x]; hv *= 1099511628211ull; }
+					fprintf(stderr, "FRAMEHASH f%d %016llX%c", f, (unsigned long long)hv, 10);
+				}
+				if (getenv("VIDSTATS") && f % 120 == 0) fprintf(stderr, "VIDSTATS f%d: vram reads %llu writes %llu, palette writes %llu, texture writes %llu, quads %llu%c", f,
+				                                                (unsigned long long)m.stat_vram_reads, (unsigned long long)m.stat_vram_writes, (unsigned long long)m.stat_pal_writes, (unsigned long long)m.stat_tex_writes, (unsigned long long)m.quads_last_frame, 10);
+				if (n == 600 || f + 1 == frames) { fprintf(stderr, "FRAMETIMES f%d: average %.2f ms, slowest %.2f ms, %d of %d over %.2f ms%c", f, sum / n, worst, over, n, budget, 10); sum = worst = 0; n = over = 0; }
+			}
+		}
 		else
 			m.run_frame();
 		if (const char *wf = getenv("WORDFIND"))
@@ -648,6 +683,7 @@ int main(int argc, char **argv)
 			const int every = atoi(se), from = getenv("SHOTFROM") ? atoi(getenv("SHOTFROM")) : 0;
 			if (every > 0 && f >= from && (f - from) % every == 0 && getenv("SHOTDIR"))
 			{
+				m.frame_sync();
 				int w = m.screen_w(), h = m.screen_h();
 				std::vector<uint8_t> rgb(size_t(w) * h * 3);
 				for (int y = 0; y < h; y++)
@@ -665,6 +701,7 @@ int main(int argc, char **argv)
 		}
 		if (seq > 0 && f >= frames - seq)
 		{
+			m.frame_sync();
 			int w = m.screen_w(), h = m.screen_h();
 			std::vector<uint8_t> rgb(size_t(w) * h * 3);
 			for (int y = 0; y < h; y++)
@@ -999,7 +1036,8 @@ int main(int argc, char **argv)
 	if (getenv("PROFILE")) prof.stop_and_report(getenv("PROFILE_TOP") ? atoi(getenv("PROFILE_TOP")) : 40);
 	if (getenv("CPUTIME")) fprintf(stderr, "CPUTIME main cpu %.1f ms, dsp %.1f ms over %d frames (%.3f ms/frame)%c", m.perf_cpu_ms, m.perf_dcs_ms, frames, m.perf_cpu_ms / frames, 10);
 	if (getenv("CPUTIME") && m.dcs()) fprintf(stderr, "DCS translated: %d, blocks made %llu, instructions interpreted %llu%c", int(m.dcs()->cpu_debug().jit_enabled), (unsigned long long)m.dcs()->cpu_debug().jit_compiled, (unsigned long long)m.dcs()->cpu_debug().jit_interpreted, 10);
-	if (getenv("CPUTIME")) fprintf(stderr, "blocks entered from the run loop: %llu, one-step %llu%c", (unsigned long long)m.cpu_debug().jit_blocks_run, (unsigned long long)m.cpu_debug().jit_single_run, 10);
+	if (getenv("CPUTIME")) fprintf(stderr, "blocks entered from the run loop: %llu, one-step %llu; parts of recompiled blocks run %llu, %llu of them in repeat mode%c", (unsigned long long)m.cpu_debug().jit_blocks_run, (unsigned long long)m.cpu_debug().jit_single_run,
+	                               (unsigned long long)m.cpu_debug().recomp_part_runs, (unsigned long long)m.cpu_debug().recomp_rep_part_runs, 10);
 	if (getenv("LINKSTAT")) { const uint64_t *w = m.cpu_debug().jit_linkwhy; fprintf(stderr, "run loop entries: repeat mode %llu, compared block %llu, not published %llu, page written %llu, one-step %llu, other %llu, hook page %llu%c", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4], (unsigned long long)w[5], (unsigned long long)w[6], 10); }
 	if (getenv("CPUTIME") && m.cpu_debug().jit_stats)
 	{
@@ -1007,6 +1045,10 @@ int main(int argc, char **argv)
 		if (m.sync_frames) fprintf(stderr, "native schedule: %llu vblanks, %llu of them without reaching a wait%c", (unsigned long long)m.sync_frames, (unsigned long long)m.sync_unheld, 10);
 		fprintf(stderr, "interpreted: outside %llu, nothing %llu, no room %llu, changed %llu, trace %llu, delay slots %llu%c", (unsigned long long)ji[0], (unsigned long long)ji[1], (unsigned long long)ji[2], (unsigned long long)ji[3], (unsigned long long)ji[4], (unsigned long long)ji[5], 10);
 	}
+	if (const DcsWorker *w = m.dcs_worker_debug())
+		fprintf(stderr, "sound worker: %llu events on the main thread, %llu on the worker; %llu drains, %llu of them a full ring%c", (unsigned long long)w->stat_main_items,
+		        (unsigned long long)w->stat_worker_items, (unsigned long long)w->stat_drains, (unsigned long long)w->stat_full_drains, 10);
+	m.frame_sync();   // (the threads' last picture and sound, RASTERTHREAD / DCSTHREAD=3)
 	if (getenv("CPUTIME") && m.cpu_debug().jit_enabled)
 		fprintf(stderr, "JIT ahead: %u blocks in %.1f ms%c", m.cpu_debug().jit_ahead, m.cpu_debug().jit_ahead_ms, 10);
 	if (getenv("CPUTIME") && m.cpu_debug().jit_stats && m.cpu_debug().jit_insts_run)
@@ -1159,6 +1201,7 @@ int main(int argc, char **argv)
 	}
 	if (m.dcs()) fprintf(stderr, "dcs: writes %llu overwrites(lost) %llu reads %llu\n", (unsigned long long)m.dcs()->stat_writes, (unsigned long long)m.dcs()->stat_overwrites, (unsigned long long)m.dcs()->stat_reads);
 	if (!savenv.empty() && !m.save_nvram(savenv)) { fprintf(stderr, "cannot save NVRAM: %s\n", savenv.c_str()); return 1; }
+	m.frame_sync();
 	int w = m.screen_w(), h = m.screen_h();
 	std::vector<uint8_t> rgb(size_t(w) * h * 3);
 	for (int y = 0; y < h; y++)

@@ -57,6 +57,9 @@ Dcs1::Dcs1(const uint16_t *rom, size_t rom_words) : m_rom(rom), m_rom_words(rom_
 	}
 
 	m_cpu = std::make_unique<adsp21xx_device>(m_bus.get(), adsp21xx_device::CHIP_TYPE_ADSP2105);
+	// (the board tells the CPU of its own writes to program RAM - data_write below - and maps it the same way always:
+	//  the blocks are compared with memory only after a write to their page)
+	m_cpu->pgm_gen_on = true;
 	m_cpu->on_sport_tx = [this](int port, uint32_t d) { sound_tx(port, d); };
 	m_cpu->on_timer_enable = [this](int s) { timer_enable(s); };
 
@@ -96,6 +99,7 @@ void Dcs1::data_write(uint32_t a, uint16_t d)
 	{
 		uint32_t &w = m_external_program_ram[a & 0x7ff];
 		w = (uint32_t(d) << 8) | (w & 0xff);
+		m_cpu->pgm_written(0x800 + (a & 0x7ff));   // (program RAM written as data: the blocks there are compared again)
 	}
 	else if (a >= 0x3000 && a < 0x3400)
 	{

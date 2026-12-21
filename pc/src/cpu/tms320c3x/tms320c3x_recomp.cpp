@@ -155,6 +155,9 @@ void tms320c3x_device::recomp_keep()
 // and where the block goes on to another block of the routine (`local`: a block's index in the file -> its label) it
 // jumps there instead of returning that block's function to the run loop.
 struct RecompHere { size_t index; uint32_t count; uint32_t rep_span; std::string name; };   // a block of the same file
+// (recomp_write) the repeat loops of the program: their last word -> their first. A block that ends a loop goes on to
+// the loop's beginning itself when the loop goes round (the repeat mode's step below), not through the run loop.
+static std::multimap<uint32_t, uint32_t> g_loop_starts;
 static void emit_block(std::string &o, const tms320c3x_device::RecompKey &k, const char *fname,
                        const std::multimap<uint32_t, RecompHere> &here, const uint8_t *var, int (*cls_of)(uint32_t),
                        bool (*is_delayed)(uint32_t), bool (*is_brc)(uint32_t), bool (*is_brd)(uint32_t), bool (*by_reg)(uint32_t), bool (*counts)(uint32_t),
@@ -242,6 +245,9 @@ static void emit_block(std::string &o, const tms320c3x_device::RecompKey &k, con
 		const uint32_t rel = uint32_t(int32_t(int16_t(last)));
 		for (uint32_t t : {end, end + rel, last & 0xffffffu, end - 1 + rel, end - 3 + rel})
 			if (std::find(to.begin(), to.end(), t & 0xffffff) == to.end()) to.push_back(t & 0xffffff);
+		const auto loops = g_loop_starts.equal_range((end - 1) & 0xffffff);
+		for (auto it = loops.first; it != loops.second; ++it)
+			if (std::find(to.begin(), to.end(), it->second) == to.end()) to.push_back(it->second);
 	}
 	std::string chain;
 	for (uint32_t t : to)
@@ -358,16 +364,43 @@ std::string tms320c3x_device::recomp_layout_text()
 	char buf[256];
 	std::string layout;
 #define RC_AT(m) std::snprintf(buf, sizeof(buf), "\tstatic_assert(offsetof(D, " #m ") == %zu, \"the core's layout: " #m "\");\n", offsetof(tms320c3x_device, m)); layout += buf;
-	RC_AT(m_pc) RC_AT(m_r) RC_AT(m_icount) RC_AT(m_delayed) RC_AT(m_irq_pending) RC_AT(m_is_lopower) RC_AT(m_bus) RC_AT(hook_filter)
-	RC_AT(m_jit_ipage) RC_AT(m_jit_pagegen) RC_AT(m_jit_codepage) RC_AT(on_xf0) RC_AT(on_xf1) RC_AT(on_hook) RC_AT(m_jit_blocks) RC_AT(m_jit_wpage)
+	C3X_RC_LAYOUT(RC_AT)
 #undef RC_AT
 	return layout;
 }
 
 uint32_t tms320c3x_device::recomp_layout()
 {
-	return hash32(recomp_layout_text() + std::to_string(sizeof(tms320c3x_device)));
+	uint32_t h = rc_layout::kSeed;
+#define RC_AT(m) h = rc_layout::mix(h, uint32_t(offsetof(tms320c3x_device, m)));
+	C3X_RC_LAYOUT(RC_AT)
+#undef RC_AT
+	return rc_layout::mix(h, uint32_t(sizeof(tms320c3x_device)));
 }
+
+// The layout function a generated file holds: the module computes the number itself, with its own compiler (see
+// cpu/recomp_layout.h); a module generated on another machine than the one it is compiled for still fits.
+static std::string rc_layout_function(const char *const *members, size_t n)
+{
+	std::string o = "\tstatic uint32_t layout()\n\t{\n\t\tuint32_t h = rc_layout::kSeed;\n";
+	for (size_t i = 0; i < n; i++) o += std::string("\t\th = rc_layout::mix(h, uint32_t(offsetof(D, ") + members[i] + ")));\n";
+	return o + "\t\treturn rc_layout::mix(h, uint32_t(sizeof(D)));\n\t}\n";
+}
+// what the generated files say about the program's std::function (the copy of the core keeps the program's as storage):
+// on Windows the program's sizes as numbers (the program is MSVC's, the module Zig's); elsewhere the module's compiler
+// is the program's, and the target's own sizes are right on any machine the files are made on
+static std::string rc_function_defines(size_t size, size_t align)
+{
+#ifdef _WIN32
+	char buf[160];
+	std::snprintf(buf, sizeof(buf), "#define CRUISN_RC_COPY\n#define CRUISN_RC_FUNCTION_SIZE %zu\n#define CRUISN_RC_FUNCTION_ALIGN %zu\n", size, align);
+	return buf;
+#else
+	(void)size; (void)align;
+	return "#include <functional>\n#define CRUISN_RC_COPY\n#define CRUISN_RC_FUNCTION_SIZE sizeof(std::function<void()>)\n#define CRUISN_RC_FUNCTION_ALIGN alignof(std::function<void()>)\n";
+#endif
+}
+
 
 // where a block goes on: its branch's or call's target, and the word after it unless it leaves for good
 int tms320c3x_device::recomp_exits(uint32_t pc, uint32_t count, const uint32_t *words, uint32_t out[2])
@@ -702,6 +735,51 @@ void tms320c3x_device::recomp_follow()
 		}
 	if (made >= kMost) std::fprintf(stderr, "recompiler: more than %zu blocks outside the program RAM - the search was stopped\n", kMost);
 
+	// 2b. the repeat loops' bodies as the run loop asks for them in repeat mode. A block is cut at the end of an active
+	//    repeat block (jit_form), so inside a loop the run loop wants blocks that the search above, made without a repeat
+	//    block in mind, does not have: a block from each address of the body up to its end. Without them every pass
+	//    of a loop ran as a run of a longer block's instructions (its second function: a call per instruction) - 59 of
+	//    61 million such runs in a race of Cruis'n USA, a seventh of the main CPU's time on the cabinet's Cortex-A53.
+	//    The loops are found in the code: RPTB (from the next word up to its address), RPTS (the next word alone).
+	size_t made_repeat = 0, loops = 0;
+	{
+		using D = tms320c3x_device;
+		std::set<std::pair<uint32_t, uint32_t>> bodies;   // (first, last)
+		const size_t known = m_jit_blocks.size();
+		for (size_t i = 1; i < known; i++)
+		{
+			const JitBlock b = m_jit_blocks[i];
+			for (uint32_t w = 0; w < b.count; w++)
+			{
+				const uint32_t op = b.words[w], at = (b.pc + w) & 0xffffff;
+				const auto h = s_tms320c3x_ops[op >> 21];
+				if (h == &D::rptb_imm) bodies.insert({(at + 1) & 0xffffff, op & 0xffffff});
+				else if (h == &D::rpts_reg || h == &D::rpts_dir || h == &D::rpts_ind || h == &D::rpts_imm) bodies.insert({(at + 1) & 0xffffff, (at + 1) & 0xffffff});
+			}
+		}
+		for (const RecompKey &k : have)
+			for (uint32_t w = 0; w < k.count; w++)
+			{
+				const uint32_t op = k.words[w], at = (k.pc + w) & 0xffffff;
+				const auto h = s_tms320c3x_ops[op >> 21];
+				if (h == &D::rptb_imm) bodies.insert({(at + 1) & 0xffffff, op & 0xffffff});
+				else if (h == &D::rpts_reg || h == &D::rpts_dir || h == &D::rpts_ind || h == &D::rpts_imm) bodies.insert({(at + 1) & 0xffffff, (at + 1) & 0xffffff});
+			}
+		const uint32_t st = m_r[kRegST].i32[0], re = m_r[kRegRE].i32[0];
+		for (const auto &[first, last] : bodies)
+		{
+			if (last < first || last - first > 1024 || !word(first) || !word(last)) continue;   // (a word that is data)
+			loops++;
+			m_r[kRegST].i32[0] = st | 0x100;   // (RM: the repeat block active, ending at `last`)
+			m_r[kRegRE].i32[0] = last;
+			for (uint32_t a = first; a <= last; a++)
+				if (word(a) && jit_compile(a) != kJitNone) made_repeat++;
+		}
+		m_r[kRegST].i32[0] = st;
+		m_r[kRegRE].i32[0] = re;
+	}
+	std::fprintf(stderr, "recompiler: %zu repeat loops, %zu blocks made for their bodies as repeat mode cuts them\n", loops, made_repeat);
+
 	// 3. the report, and what the run executed against what was found
 	if (m_recomp_code.size() != code.size()) m_recomp_code.assign(code.begin(), code.end());
 	else for (size_t i = 0; i < code.size(); i++) if (!m_recomp_code[i]) m_recomp_code[i] = code[i];   // (with the earlier pass: see run())
@@ -844,10 +922,37 @@ bool tms320c3x_device::recomp_write(const char *path, const char *name, int part
 	// The copy of the core must lay the object out as this program does (emu_compat.h, CRUISN_RC_COPY): the size of a
 	// std::function here, and the places of the members the blocks use, checked when the file is compiled.
 	char buf[256];
-	std::snprintf(buf, sizeof(buf), "#define CRUISN_RC_COPY\n#define CRUISN_RC_FUNCTION_SIZE %zu\n#define CRUISN_RC_FUNCTION_ALIGN %zu\n",
-	              sizeof(on_xf0), alignof(decltype(on_xf0)));
-	const std::string defines = buf;
-	const std::string layout = recomp_layout_text();
+	// the repeat loops (see g_loop_starts)
+	g_loop_starts.clear();
+	for (const RecompKey &k : keys)
+		for (uint32_t w = 0; w < k.count; w++)
+		{
+			const uint32_t op = k.words[w], at = (k.pc + w) & 0xffffff;
+			const auto h = s_tms320c3x_ops[op >> 21];
+			if (h == &D::rptb_imm) g_loop_starts.emplace(op & 0xffffff, (at + 1) & 0xffffff);
+			else if (h == &D::rpts_reg || h == &D::rpts_dir || h == &D::rpts_ind || h == &D::rpts_imm) g_loop_starts.emplace((at + 1) & 0xffffff, (at + 1) & 0xffffff);
+		}
+	for (auto it = g_loop_starts.begin(); it != g_loop_starts.end();)
+	{
+		// (one entry per pair)
+		auto next = std::next(it);
+		while (next != g_loop_starts.end() && next->first == it->first && next->second == it->second) next = g_loop_starts.erase(next);
+		it = next;
+	}
+	const std::string defines = rc_function_defines(sizeof(on_xf0), alignof(decltype(on_xf0)));
+	static const char *const kLayoutMembers[] = {
+#define RC_NAME(m) #m,
+		C3X_RC_LAYOUT(RC_NAME)
+#undef RC_NAME
+	};
+#ifdef _WIN32
+	const std::string layout = recomp_layout_text() + rc_layout_function(kLayoutMembers, sizeof(kLayoutMembers) / sizeof(kLayoutMembers[0]));
+	char size_assert[96];
+	std::snprintf(size_assert, sizeof(size_assert), "\tstatic_assert(sizeof(D) == %zu, \"the core's layout\");\n", sizeof(tms320c3x_device));
+#else
+	const std::string layout = rc_layout_function(kLayoutMembers, sizeof(kLayoutMembers) / sizeof(kLayoutMembers[0]));
+	const char *const size_assert = "";
+#endif
 	// The files hold about the same number of instructions each (not of blocks: the blocks of the upper addresses are
 	// long), so that compiling them side by side takes as long as one of them.
 	std::vector<size_t> bound(size_t(parts) + 1, keys.size());
@@ -896,8 +1001,8 @@ bool tms320c3x_device::recomp_write(const char *path, const char *name, int part
 			"#undef C3X_RC_COPY\n"
 			"#undef tms320c3x_device\n\n"
 			"static uint32_t kState%08X[2 * %zu];   // each block's index and page count (C3xRecompBlock::state)\n\n"
-			"template <> struct c3x_recomp_part<0x%08Xu>\n{\n\tusing D = c3x_core_%08X;\n\tstatic_assert(sizeof(D) == %zu, \"the core's layout\");\n",
-			name, part + 1, parts, hi - lo, tag, defines.c_str(), tag, tag, hi - lo, tag, tag, sizeof(tms320c3x_device));
+			"template <> struct c3x_recomp_part<0x%08Xu>\n{\n\tusing D = c3x_core_%08X;\n%s",
+			name, part + 1, parts, hi - lo, tag, defines.c_str(), tag, tag, hi - lo, tag, tag, size_assert);
 		o += line;
 		o += layout;
 		// the functions' names (two blocks of the same address and length with different words: the second one gets the
@@ -1049,7 +1154,7 @@ bool tms320c3x_device::recomp_write(const char *path, const char *name, int part
 			std::snprintf(line, sizeof(line), "\t{0x%06Xu, %u, kWords + %zu, &P::%s, kState%08X + %zu, %s, %s, %d},\n", keys[i].pc, keys[i].count, at, names[i - lo].c_str(), tag, 2 * (i - lo), mask, part, delay_of[i - lo]); o += line;
 			at += keys[i].count;
 		}
-		std::snprintf(line, sizeof(line), "};\nC3xRecompSet kSet = {\"%s\", kBlocks, %zu, nullptr, 0x%08Xu};\n[[maybe_unused]] const int kRegistered = (c3x_recomp_register(&kSet), 0);\n}\n", name, hi - lo, recomp_layout());
+		std::snprintf(line, sizeof(line), "};\nC3xRecompSet kSet = {\"%s\", kBlocks, %zu, nullptr, P::layout()};\n[[maybe_unused]] const int kRegistered = (c3x_recomp_register(&kSet), 0);\n}\n", name, hi - lo);
 		o += line;
 		// the file is only written when it changes (the build compiles again what is new)
 		const std::string file = std::string(path) + "_" + std::to_string(part) + ".cpp";

@@ -2,6 +2,7 @@
 // copyright-holders:Aaron Giles
 // Freestanding adaptation of MAME's ADSP-21xx core (ADSP-2105 only) for the Cruis'n USA PC port.
 
+#include <bit>
 #include "adsp2100.h"
 
 adsp21xx_device::adsp21xx_device(bus_t *bus, uint32_t chiptype) :
@@ -17,6 +18,7 @@ adsp21xx_device::adsp21xx_device(bus_t *bus, uint32_t chiptype) :
 	m_mstat_mask((m_chip_type >= CHIP_TYPE_ADSP2101) ? 0x7f : 0x0f),
 	m_imask_mask((m_chip_type >= CHIP_TYPE_ADSP2181) ? 0x3ff : (m_chip_type >= CHIP_TYPE_ADSP2101) ? 0x3f : 0x0f)
 {
+	std::fill(std::begin(m_pgen), std::end(m_pgen), 1u);   // (a block's count 0: never compared yet)
 	// initialize remaining state
 	memset(&m_core, 0, sizeof(m_core));
 	memset(&m_alt, 0, sizeof(m_alt));
@@ -107,6 +109,7 @@ adsp21xx_device::adsp21xx_device(bus_t *bus, uint32_t chiptype) :
 
 void adsp21xx_device::load_boot_data(uint8_t *srcdata, uint32_t *dstdata)
 {
+	pgm_written_all();
 	// see how many words we need to copy
 	int pagelen = (srcdata[3] + 1) * 8;
 	for (int i = 0; i < pagelen; i++)
@@ -207,6 +210,30 @@ inline void adsp21xx_device::program_write(uint32_t addr, uint32_t data)
 	uint32_t *p = m_bus->ppage[addr >> PAGE_SHIFT];
 	if (p) p[addr & (PAGE_WORDS - 1)] = data;
 	else m_bus->pgm_write(m_bus->ctx, addr, data);
+	if (pgm_gen_on) pgm_written(addr);
+}
+
+void adsp21xx_device::pgm_written(uint32_t addr)
+{
+	const uint32_t page = (addr & 0x3fff) >> PAGE_SHIFT;
+	if (m_palias_of[page] != m_bus->ppage[page])
+	{
+		// (the pages' mapping is new: which page numbers show the same memory)
+		for (uint32_t p = 0; p < uint32_t(PAGE_COUNT); p++)
+		{
+			m_palias_of[p] = m_bus->ppage[p];
+			m_palias[p] = 0;
+			for (uint32_t q = 0; q < uint32_t(PAGE_COUNT); q++)
+				if (m_bus->ppage[q] && m_bus->ppage[q] == m_bus->ppage[p]) m_palias[p] |= uint64_t(1) << q;
+		}
+	}
+	uint64_t a = m_palias[page] | (uint64_t(1) << page);
+	while (a) { m_pgen[std::countr_zero(a)]++; a &= a - 1; }
+}
+
+void adsp21xx_device::pgm_written_all()
+{
+	for (uint32_t &g : m_pgen) g++;
 }
 
 inline uint32_t adsp21xx_device::opcode_read()

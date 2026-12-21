@@ -27,6 +27,9 @@ if(NOT MSVC)
   # by default, x86-64 MSVC never). The emulated CPUs' floating point and the renderers are compared bit for bit -
   # with MAME and between the platforms.
   add_compile_options(-ffp-contract=off)
+  # (the printf-like wrappers - vc_log, the recompilers' put - take a format that is not a literal: the NDK makes that
+  #  an error by default)
+  add_compile_options(-Wno-format-security)
 endif()
 
 option(C3X_PROFILE "count executed opcodes (development)" OFF)
@@ -51,7 +54,7 @@ target_include_directories(cpu_c3x PUBLIC src)
 
 add_library(miniz STATIC third_party/miniz/miniz.c)
 target_include_directories(miniz PUBLIC third_party/miniz)
-add_library(machine STATIC src/machine/midvunit.cpp src/machine/cmos.cpp src/machine/nvram_manager.cpp src/machine/rom_patches.cpp src/machine/dcs_worker.cpp src/machine/recomp_module.cpp src/machine/telemetry.cpp src/machine/vunit_comm.cpp src/machine/vunit_interp.cpp src/net/room.cpp src/net/waitroom.cpp src/video/png_io.cpp src/video/texrepl.cpp src/audio/dcs.cpp src/audio/dcs2.cpp src/emu/mame_sched.cpp)
+add_library(machine STATIC src/machine/midvunit.cpp src/machine/cmos.cpp src/machine/nvram_manager.cpp src/machine/rom_patches.cpp src/machine/dcs_worker.cpp src/machine/recomp_module.cpp src/machine/telemetry.cpp src/machine/vunit_comm.cpp src/machine/vunit_interp.cpp src/machine/raster_worker.cpp src/net/room.cpp src/net/waitroom.cpp src/video/png_io.cpp src/video/texrepl.cpp src/audio/dcs.cpp src/audio/dcs2.cpp src/emu/mame_sched.cpp)
 if(WIN32)
   target_link_libraries(machine PUBLIC ws2_32 winhttp iphlpapi)   # (the link between cabinets: src/machine/vunit_comm.cpp)
 endif()
@@ -171,9 +174,19 @@ endif()
 
 endif()   # (WIN32: the package)
 
+# The Android game program (src/main_android.cpp; ports/android/build.sh makes the APK): a NativeActivity's library
+if(ANDROID)
+  set(glue ${ANDROID_NDK}/sources/android/native_app_glue)
+  add_library(midv_android SHARED src/main_android.cpp ${glue}/android_native_app_glue.c)
+  set_target_properties(midv_android PROPERTIES OUTPUT_NAME midv)
+  target_include_directories(midv_android PRIVATE ${glue})
+  target_link_libraries(midv_android PRIVATE machine android log EGL GLESv3 aaudio)
+  target_link_options(midv_android PRIVATE -u ANativeActivity_onCreate)
+endif()
+
 # The game program everywhere but Windows (src/main_sdl.cpp): SDL3 for the window, sound and controls. SDL3 is the
 # system's (Homebrew's on macOS; the Android build brings its own).
-if(NOT WIN32)
+if(NOT WIN32 AND NOT ANDROID)
   find_package(SDL3 CONFIG)
   if(SDL3_FOUND)
     add_executable(midv src/main_sdl.cpp)

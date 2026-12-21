@@ -9,6 +9,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "cpu/recomp_layout.h"
+
+// the members the recompiled blocks use (their places are the module's layout check, recomp_layout)
+#define C3X_RC_LAYOUT(X) X(m_pc) X(m_r) X(m_icount) X(m_delayed) X(m_irq_pending) X(m_is_lopower) X(m_bus) X(hook_filter) \
+	X(m_jit_ipage) X(m_jit_pagegen) X(m_jit_codepage) X(on_xf0) X(on_xf1) X(on_hook) X(m_jit_blocks) X(m_jit_wpage)
+
 class tms320c3x_device;
 template <unsigned> struct c3x_recomp_part;
 

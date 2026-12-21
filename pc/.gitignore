@@ -8,3 +8,4 @@ shot.png
 release/
 release CLEAN/
 third_party/zig/
+ports/android/debug.keystore
