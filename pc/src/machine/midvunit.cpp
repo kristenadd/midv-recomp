@@ -331,7 +331,8 @@ uint16_t MidVUnit::link_dsw(uint16_t dsw, int cabinet, int cabinets) const
 
 int MidVUnit::apply_game_patches(std::vector<uint32_t> &rom, const RomPatchOptions &o, std::string &log) const
 {
-	return m_world ? apply_world_rom_patches(rom, o, log) : m_offroad ? apply_offroad_rom_patches(rom, o, log) : apply_rom_patches(rom, o, log);
+	const int skipped = o.skip_chip_tests ? skip_chip_tests(rom, log) : 0;
+	return skipped + (m_world ? apply_world_rom_patches(rom, o, log) : m_offroad ? apply_offroad_rom_patches(rom, o, log) : apply_rom_patches(rom, o, log));
 }
 
 std::vector<std::pair<uint32_t, uint32_t>> MidVUnit::patch_sites() const

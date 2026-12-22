@@ -235,6 +235,7 @@ int main(int argc, char **argv)
 	if (getenv("NOSELHOLD")) m.world_hold_track_textures = false;   // the track's textures written over the selection screens' sheet, as loaded
 	if (getenv("ROUTINES")) m.debug_routines = true;
 	if (const char *ao = getenv("AUTOOC")) m.auto_overclock = atoi(ao) != 0;
+	if (getenv("SKIPTESTS")) m.rom_patches.skip_chip_tests = true;   // the power-up without its ROM and texture RAM tests (Android)
 	if (getenv("SMOOTH")) m.rom_patches.smooth_frames = true;
 	// NATIVERATE=1: a game frame per vblank in a race (MidVUnit::native_rate). NRFAST=<hex,hex,...>: the wake addresses of
 	// the processes that run every frame, instead of the machine's list. NRCENSUS=1: the processes a race runs, at the end.
@@ -332,7 +333,7 @@ int main(int argc, char **argv)
 	}
 	if (!loadnv.empty() && !m.load_nvram(loadnv)) { fprintf(stderr, "Cannot load CMOS: %s\n", loadnv.c_str()); return 1; }
 	if (getenv("DEFAULT_NV")) m.load_default_nvram();
-	if (const char *adj = getenv("ADJ")) { int idx, val, n = 0; const char *q = adj; while (sscanf(q, "%d=%d%n", &idx, &val, &n) == 2) { if (m.is_world()) cmos::set_world(m.nvram(), idx, uint32_t(val)); else cmos::set(m.nvram(), idx, uint32_t(val)); q += n; if (*q == ',') q++; } }
+	if (const char *adj = getenv("ADJ")) { int idx, val, n = 0; const char *q = adj; while (sscanf(q, "%d=%d%n", &idx, &val, &n) == 2) { if (m.is_world() || m.is_offroad()) cmos::set_world(m.nvram(), idx, uint32_t(val)); else cmos::set(m.nvram(), idx, uint32_t(val)); q += n; if (*q == ',') q++; } }
 	if (!makenv.empty()) { run_auto_setup(m); m.save_nvram(makenv); fprintf(stderr, "saved %s\n", makenv.c_str()); return 0; }
 	const auto wall0 = std::chrono::steady_clock::now();
 	SampleProfiler prof;

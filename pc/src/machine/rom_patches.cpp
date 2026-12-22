@@ -801,6 +801,34 @@ int apply_offroad_rom_patches(std::vector<uint32_t> &ram, const RomPatchOptions 
 	return applied;
 }
 
+// The power-up's screen of the CPU board (MEMTEST.ASM, TEST_CHIPS): it goes through a list of chips, seven words each - the
+// test, the box's corners, the name, RAM or ROM. The colour, video and fast RAM come first and are tested before the list
+// itself is walked; from the first ROM on (TESTING_CHIPS) it adds up every ROM and tests the texture RAM, some 400 frames.
+// A RAM chip whose test is -1 ends the walk: the first ROM's entry is made one. Only data changes, the program's code stays.
+// (The program ROMs' boxes, U10 to U13, are red with this port in any case: their sums are those of the ROMs as they come,
+// and the patches of this file are in them.)
+int skip_chip_tests(std::vector<uint32_t> &rom, std::string &log)
+{
+	auto entry = [&](size_t i) {   // (the corners in the picture, RAM or ROM)
+		return rom[i + 1] < rom[i + 3] && rom[i + 3] < 560 && rom[i + 2] < rom[i + 4] && rom[i + 4] < 450 && rom[i + 6] < 2;
+	};
+	constexpr size_t kFirst = 10, kEntries = 34;   // (six RAMs, the four fast RAMs, then the list proper: 24 entries, USA 28)
+	for (size_t i = 0; i + kEntries * 7 <= std::min<size_t>(0x20000, rom.size()); i++)
+	{
+		if (rom[i + 1] != 130 || rom[i + 2] != 250 || rom[i + 3] != 190 || rom[i + 4] != 266) continue;   // U85, the first
+		bool all = true;
+		for (size_t k = 0; k < kEntries && all; k++) all = entry(i + k * 7) && rom[i + k * 7] >= 0xC00000u && rom[i + k * 7] < 0xD00000u;
+		const size_t first = i + kFirst * 7;
+		if (!all || rom[first + 6] != 1 || rom[first - 1] != 1 || rom[i + 5 * 7 + 6] != 0) continue;
+		rom[first] = 0xffffffffu;
+		rom[first + 6] = 0;
+		log += "  power-up: the ROMs' and the texture RAM's tests left out\n";
+		return 1;
+	}
+	log += "  power-up: the list of chip tests not found\n";
+	return 0;
+}
+
 int apply_world_rom_patches(std::vector<uint32_t> &ram, const RomPatchOptions &opt, std::string &log)
 {
 	int distance_applied = 0;

@@ -3,6 +3,7 @@
 package com.kaddington.midvrecomp;
 
 import android.app.NativeActivity;
+import android.content.Intent;
 import android.os.Bundle;
 import android.view.View;
 import android.view.WindowManager;
@@ -13,6 +14,13 @@ public class MidvActivity extends NativeActivity {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_FULLSCREEN);
         hideSystemBars();
+    }
+
+    /** Started again while it runs (the launcher's icon): the new intent's settings count (main_android.cpp, LaunchSettings) */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
     }
 
     @Override

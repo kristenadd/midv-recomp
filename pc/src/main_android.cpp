@@ -11,6 +11,9 @@
 // set comes with it (assets/roms) and is copied to the app's folder on the first start; the saves (NVRAM, the pedals'
 // travel) are kept there too.
 //
+// The launch extras free_play (0 | 1), attract_sound (0 | 1) and difficulty (0-9, Off Road Challenge 0-10) are the operator's settings of those
+// names, written to the game's CMOS (a launcher's options; without them the game's service menu decides).
+//
 // Controls on the cabinet (/dev/umidokey3, /dev/umidokey: an app whose targetSdk is 25 may read them): the wheel, gas,
 // brake; START start; LIVE a coin; VIEW the next view; the shifter the gears; START + LIVE held 1 s quits; VIEW + LIVE
 // held 2 s is the TEST switch. Elsewhere: a game controller (left stick, triggers, A gas, B brake, Start, Select coin,
@@ -40,6 +43,7 @@
 #include <vector>
 
 #include "audio/dcs.h"
+#include "machine/cmos.h"
 #include "machine/midvunit.h"
 #include "machine/offroad_pilot.h"
 #include "machine/telemetry.h"
@@ -53,6 +57,8 @@ namespace {
 android_app *g_app = nullptr;
 std::atomic<bool> g_quit{false};
 std::atomic<bool> g_paused{false};
+std::atomic<bool> g_powering_up{true};   // (the power-up's screens are not shown: black until the attract mode)
+std::atomic<bool> g_resumed{false};   // (come back to the front: perhaps by a new launch, with other settings)
 
 // ---- small things
 std::string intent_option(const char *name)
@@ -146,6 +152,7 @@ bool g_buf565 = true;   // (launch extras buf=<w>x<h> and fmt=565|8888, tests: w
 void on_frame(const uint32_t *frame, int w, int h, const uint32_t *pal)
 {
 	// (the rasteriser's thread: into a buffer neither newest nor shown)
+	if (g_powering_up.load()) return;
 	g_handed.fetch_add(1);
 	int slot;
 	{
@@ -573,7 +580,7 @@ void on_command(android_app *app, int32_t cmd)
 		break;
 	}
 	case APP_CMD_PAUSE: g_paused.store(true); break;
-	case APP_CMD_RESUME: g_paused.store(false); break;
+	case APP_CMD_RESUME: g_paused.store(false); g_resumed.store(true); break;
 	case APP_CMD_DESTROY: g_quit.store(true); break;
 	default: break;
 	}
@@ -590,6 +597,36 @@ void read_events(bool block)
 		block = false;
 	}
 }
+
+// The operator's settings the launch gives, written to the CMOS as the service menu does. The games read them there
+// whenever they need them, so a game gone back to with other settings takes them too; one that is as it was given last
+// is left alone (the service menu may have changed it since).
+struct LaunchSettings
+{
+	int free_play = -1, difficulty = -1, attract_sound = -1;
+
+	static int number(const char *name, int max)
+	{
+		const std::string s = intent_option(name);
+		int v = -1;
+		return std::sscanf(s.c_str(), "%d", &v) == 1 && v >= 0 && v <= max ? v : -1;
+	}
+	void apply(MidVUnit &m, bool world, bool offroad)
+	{
+		// (Cruis'n World's cells and Off Road Challenge's: launcher.cpp, world_adjustments and offroad_adjustments)
+		auto give = [&](const char *name, int &last, int index, int max)
+		{
+			const int v = number(name, max);
+			if (v < 0 || v == last) return;
+			last = v;
+			if (world || offroad) cmos::set_world(m.nvram(), index, uint32_t(v)); else cmos::set(m.nvram(), index, uint32_t(v));
+			LOG("%s: %d", name, v);
+		};
+		give("free_play", free_play, world ? 26 : offroad ? 28 : int(cmos::ADJ_FREE_PLAY), 1);
+		give("difficulty", difficulty, world ? 28 : offroad ? 30 : int(cmos::ADJ_DIFFICULTY), offroad ? 10 : 9);
+		give("attract_sound", attract_sound, world ? 31 : offroad ? 33 : int(cmos::ADJ_ATTRACT_MODE_SOUND), 1);
+	}
+};
 
 // the V-Unit's inputs from the cabinet, the controllers and the keyboard
 struct Controls
@@ -725,6 +762,7 @@ void android_main(android_app *app)
 	std::string err;
 	if (!recomp_load_module(world ? "libmidv_world.so" : offroad ? "libmidv_offroad.so" : "libmidv_usa.so", err)) { LOG("recompiled program: %s", err.c_str()); g_quit.store(true); }
 	auto m = std::make_unique<MidVUnit>();
+	LaunchSettings settings;
 	if (!g_quit.load() && !m->load_roms(rom, version, err)) { LOG("ROM: %s", err.c_str()); g_quit.store(true); }
 	const uint16_t dsw = world ? 0xf9ec : offroad ? 0xfffd : 0xf9bf;   // (config/settings.h dsw_world, dsw_offroad, dsw_usa)
 	if (!g_quit.load())
@@ -734,6 +772,7 @@ void android_main(android_app *app)
 		m->rom_patches.cruise_leg_rate = !world && !offroad;
 		m->steady_cadence = schedule;
 		m->rom_patches.world_garage_timeout = true;
+		m->rom_patches.skip_chip_tests = true;
 		m->cpu_debug().jit_enabled = true;
 		m->raster_thread = true;
 		m->raster_core = core_raster;
@@ -749,8 +788,10 @@ void android_main(android_app *app)
 		m->cpu_debug().jit_static = m->cpu_debug().jit_strict = true;
 		if (m->dcs()) m->dcs()->cpu_debug().jit_static = m->dcs()->cpu_debug().jit_strict = true;
 		if (!m->load_nvram(data + "/" + version + ".nv")) m->load_default_nvram();
+		g_resumed.store(false);
+		settings.apply(*m, world, offroad);
 		m->inputs.dsw = dsw;
-		// the power-up tests at full speed, no sound, until the attract mode draws (main_win.cpp, boot_to_attract)
+		// the power-up (without its long tests: skip_chip_tests) at full speed, no sound, no picture, until the attract mode draws (main_win.cpp, boot_to_attract)
 		const double t0 = os::seconds();
 		int f = 0;
 		for (; f < 6000 && !g_quit.load(); f++)
@@ -763,6 +804,7 @@ void android_main(android_app *app)
 		}
 		LOG("power-up: %d frames in %.1f s", f, os::seconds() - t0);
 		m->frame_sync();
+		g_powering_up.store(false);
 		m->on_audio = [](const int16_t *b, int n, double r) { g_sound.push(b, n, r); };
 		g_sound.open();
 	}
@@ -782,6 +824,7 @@ void android_main(android_app *app)
 	{
 		read_events(g_paused.load());
 		if (g_paused.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+		if (g_resumed.exchange(false)) settings.apply(*m, world, offroad);
 		const double q = g_sound.queued_seconds();
 		if (q >= queue_s) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
 		// (behind from below half the queue until seven eighths of it again: see g_behind)
@@ -843,6 +886,9 @@ void android_main(android_app *app)
 	g_pic_cv.notify_all();
 	renderer.join();
 	m.reset();
+	// The process ends with the game: Android would keep it, and the next start would find this one's state in it (g_quit
+	// set: back in the launcher at once). Only when the activity has left the front, so that it is not taken for a crash.
 	ANativeActivity_finish(app->activity);
-	while (!app->destroyRequested) read_events(true);
+	for (int i = 0; i < 40 && !g_paused.load() && !app->destroyRequested; i++) read_events(true);
+	_exit(0);
 }

@@ -33,7 +33,12 @@ struct RomPatchOptions
 	// Off Road Challenge: every projection loop notes a point's depth beside its x and y (three of its loops do not;
 	// the renderer's perspective and fade need it: MidVUnit::quad_z, rom_patches.cpp)
 	bool depth_points = true;
+	// The power-up's long chip tests (the ROMs' checksums, the texture RAM) left out: skip_chip_tests, rom_patches.cpp
+	bool skip_chip_tests = false;
 };
+
+// all three games: ends the list of chips the power-up tests before its ROMs; the number of patches applied (0: no such list)
+int skip_chip_tests(std::vector<uint32_t> &rom, std::string &log);
 
 // patches `ram` (the first words of the program, as copied to RAM at boot); returns the number of patches applied
 int apply_rom_patches(std::vector<uint32_t> &ram, const RomPatchOptions &opt, std::string &log);

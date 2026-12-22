@@ -230,6 +230,11 @@ On the cabinet the game reads the wheel, the pedals (their travel learned) and t
 VIEW the next view, the shifter the gears; START + LIVE held quits, VIEW + LIVE held is the TEST switch. In Off Road
 Challenge START is also the nitro, as on its own cabinet.
 
+A launcher can give the operator's settings as extras: `free_play` (0, 1), `attract_sound` (0, 1) and `difficulty` (0-9,
+Off Road Challenge 0-10), e.g. `--es difficulty 7`. They are written to the game's CMOS at each start; without them its
+service menu decides. The power-up is not shown, and its long tests (the ROMs' checksums, the texture RAM) are left out:
+2 to 5 seconds to the attract mode instead of 7 to 9.
+
 The profile (`profile.sh`) lays each game's recompiled program out with its hot code together: the A53's 32 KB
 instruction cache is what limits a program of tens of megabytes. Off Road Challenge needs it (24 -> 12 ms a frame); the
 Cruis'n games gain a quarter. It has to be made on the cabinet itself (a profile from another processor does not fit),
