@@ -111,7 +111,7 @@ void DcsWorker::run()
 #ifdef _WIN32
 	os::thread_raise_priority();
 #endif
-	if (m_core >= 0) os::pin_thread_to_core(m_core);
+	if (m_core >= 0) { os::pin_thread_to_core(m_core); os::thread_raise_priority(); }
 	int idle = 0;
 	for (;;)
 	{

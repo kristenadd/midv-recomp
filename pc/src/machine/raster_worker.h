@@ -44,8 +44,15 @@ public:
 
 	// main thread: a command (after those queued before it); returns how many have been queued with it
 	uint32_t push(const RasterCmd &c);
-	// main thread: every queued command done
-	void sync();
+	// main thread: every queued command done (at once when nothing was queued since the last sync: a CPU access to video
+	// or texture RAM syncs, and a texture upload is hundreds of thousands of them)
+	void sync()
+	{
+		const uint32_t h = m_head.load(std::memory_order_relaxed);
+		if (h == m_synced) return;
+		wait_for(h);
+		m_synced = h;
+	}
 	// main thread: the first `count` commands queued done
 	void wait_for(uint32_t count);
 
@@ -58,6 +65,7 @@ private:
 	alignas(64) std::atomic<uint32_t> m_head{0};   // commands queued (the main thread's)
 	alignas(64) std::atomic<uint32_t> m_tail{0};   // commands done (the worker's)
 	alignas(64) std::atomic<bool> m_sleeping{false};
+	uint32_t m_synced = 0;   // (the main thread's) commands known done
 	std::atomic<bool> m_quit{false};
 	std::mutex m_mx;
 	std::condition_variable m_cv;

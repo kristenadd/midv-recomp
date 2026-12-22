@@ -391,6 +391,14 @@ int main(int argc, char **argv)
 			if (hit(140) || hit(320) || hit(500) || hit(680) || hit(860) || hit(1040)) m.inputs.in0 &= ~in0bit::START;
 			if (af > 1300) m.inputs.accel = 255;
 		}
+		// APPPLAY=1: the Android program's autoplay (main_android.cpp) - a coin every 600 frames, start every 180, the
+		// throttle on from frame 200 - so that its races can be timed here
+		if (getenv("APPPLAY"))
+		{
+			if (f % 600 >= 30 && f % 600 < 40) m.inputs.in0 &= uint16_t(~in0bit::COIN1);
+			if (f % 180 >= 100 && f % 180 < 110) m.inputs.in0 &= uint16_t(~in0bit::START);
+			if (f > 200) m.inputs.accel = 255;
+		}
 		// PUMP=<from>,<to>[,<half>]: the throttle on and off every <half> vblanks (30) between those frames - the engine
 		// revved on the start line. REVLOG=<from>: a line per vblank from there of what the engine's force reads
 		if (const char *pu = getenv("PUMP"))
@@ -650,6 +658,22 @@ int main(int argc, char **argv)
 				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), budget = 1000.0 / m.refresh_hz();
 				static double sum = 0, worst = 0; static int n = 0, over = 0;
 				sum += ms; n++; worst = std::max(worst, ms); over += ms > budget;
+				// SLOWFRAME=<ms>: each frame that took longer, by number - what it did (video and texture memory accesses) and
+				// how its main CPU ran (blocks, one-steps, parts; why the run loop was entered, as LINKSTAT counts it)
+				{
+					const auto &d = m.cpu_debug();
+					static uint64_t last[16] = {};
+					const uint64_t now[16] = {m.stat_vram_writes, m.stat_vram_reads, m.stat_tex_writes, d.jit_blocks_run, d.jit_single_run, d.recomp_part_runs, d.recomp_rep_part_runs,
+					                          d.jit_linkwhy[0], d.jit_linkwhy[1], d.jit_linkwhy[2], d.jit_linkwhy[3], d.jit_linkwhy[4], d.jit_linkwhy[5], d.jit_linkwhy[6], 0, 0};
+					uint64_t x[16];
+					for (int i = 0; i < 16; i++) { x[i] = now[i] - last[i]; last[i] = now[i]; }
+					if (const char *sf = getenv("SLOWFRAME"); sf && ms > atof(sf))
+						fprintf(stderr, "SLOWFRAME f%d %.2f ms: vram writes %llu, reads %llu, texture writes %llu; blocks entered %llu, one-step %llu, parts %llu (repeat mode %llu); "
+						        "run loop entries: repeat mode %llu, compared %llu, not published %llu, page written %llu, one-step %llu, other %llu, hook page %llu%c", f, ms,
+						        (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2], (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5],
+						        (unsigned long long)x[6], (unsigned long long)x[7], (unsigned long long)x[8], (unsigned long long)x[9], (unsigned long long)x[10], (unsigned long long)x[11],
+						        (unsigned long long)x[12], (unsigned long long)x[13], 10);
+				}
 				if (getenv("FRAMEHASH"))
 				{
 					m.frame_sync();   // (with RASTERTHREAD: the picture is finished on its thread)
@@ -660,7 +684,8 @@ int main(int argc, char **argv)
 				}
 				if (getenv("VIDSTATS") && f % 120 == 0) fprintf(stderr, "VIDSTATS f%d: vram reads %llu writes %llu, palette writes %llu, texture writes %llu, quads %llu%c", f,
 				                                                (unsigned long long)m.stat_vram_reads, (unsigned long long)m.stat_vram_writes, (unsigned long long)m.stat_pal_writes, (unsigned long long)m.stat_tex_writes, (unsigned long long)m.quads_last_frame, 10);
-				if (n == 600 || f + 1 == frames) { fprintf(stderr, "FRAMETIMES f%d: average %.2f ms, slowest %.2f ms, %d of %d over %.2f ms%c", f, sum / n, worst, over, n, budget, 10); sum = worst = 0; n = over = 0; }
+				// (FRAMEWINDOW=<frames>: a line every so many frames instead of 600)
+				if (n == (getenv("FRAMEWINDOW") ? atoi(getenv("FRAMEWINDOW")) : 600) || f + 1 == frames) { fprintf(stderr, "FRAMETIMES f%d: average %.2f ms, slowest %.2f ms, %d of %d over %.2f ms%c", f, sum / n, worst, over, n, budget, 10); sum = worst = 0; n = over = 0; }
 			}
 		}
 		else

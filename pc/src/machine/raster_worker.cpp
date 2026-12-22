@@ -43,7 +43,6 @@ void RasterWorker::wait_for(uint32_t count)
 	}
 }
 
-void RasterWorker::sync() { wait_for(m_head.load(std::memory_order_relaxed)); }
 
 
 void RasterWorker::run()

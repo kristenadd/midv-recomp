@@ -478,12 +478,19 @@ int tms320c3x_device::run(int cycles)
 					if (b->rfn) { for (void *f = b->rfn(this); f; f = reinterpret_cast<C3xRecompFn>(f)(this)) {} }
 					else if (b->rpart) { recomp_part_runs++; if (IREG(TMR_ST) & RMFLAG) recomp_rep_part_runs++; b->rpart(this, b->rfrom, b->rto); }
 					else b->code(this);
-					if (m_icount <= 0 || (IREG(TMR_ST) & RMFLAG) || m_is_lopower || m_pc > 0xffffff || hook_filter[m_pc & kHookMask]) break;
+					// In repeat mode too: only the repeat block's end (the step above) and a block it ends inside of are the
+					// loop's own. (Cruis'n USA leaves a repeat block by a branch with the mode still on - its polygon loop
+					// skips the polygons facing away so - and its program ran on in repeat mode until it came back there: in
+					// a race with many polygons a fifth of the main CPU's time went to the loop around blocks.)
+					if (m_icount <= 0 || m_is_lopower || m_pc > 0xffffff || hook_filter[m_pc & kHookMask]) break;
+					const bool rm = (IREG(TMR_ST) & RMFLAG) != 0;
+					if (rm && m_pc == IREG(TMR_RE) + 1) break;
 					const uint32_t *t = m_jit_ipage[0][m_pc >> PAGE_SHIFT];
 					const uint32_t ni = t ? t[m_pc & (PAGE_WORDS - 1)] : 0;
 					if (ni == 0 || ni == kJitNone) break;
 					b = &m_jit_blocks[ni];
 					if (m_icount < b->count || b->interp || !jit_valid(b)) break;
+					if (rm && uint32_t(IREG(TMR_RE) - m_pc) < uint32_t(b->rep_span)) break;
 				}
 				continue;
 			}

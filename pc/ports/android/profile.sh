@@ -11,7 +11,9 @@
 # The profile has to come from the 32-bit ARM build itself: one made on another processor does not fit its functions.
 #
 # PROFILE_FRAMES: the run's length (4300: the power-up and a race; more covers more of the game - Off Road Challenge's
-# second course needed 9000).
+# second course needed 9000). The Cruis'n games then run again as the Android program's autoplay drives them
+# (APPPLAY, PROFILE_APP_FRAMES, 10500): its second race is another course, and with the first run's profile alone
+# Cruis'n USA's main CPU needed 15 ms a frame there against 8 elsewhere. The two runs' counts are added up.
 # Needs what build.sh needs, and the cabinet on adb (about 150 MB free on /data while it runs; removed afterwards).
 # A profile belongs to the generated code: make it again after a change to the recompiler or the cores.
 set -euo pipefail
@@ -59,7 +61,13 @@ for game in $games; do
 	echo "== $game: a race on the cabinet"
 	"$adb" shell "cd $dev && rm -f raw/* && LLVM_PROFILE_FILE=$dev/raw/%m.profraw PIN=1,2,3 DCSTHREAD=3 RASTERTHREAD=1 PALDISPLAY=1 \
 		RECOMP_DLL=./gen-$game.so JIT=1 DCSJIT=1 STATIC=2 DEFAULT_NV=1 STEADY=3 ./cruisn_headless --rom $zip.zip --ver $ver \
-		--frames ${PROFILE_FRAMES:-4300} --autoplay $drive > /dev/null 2>&1; rm -f gen-$game.so $zip.zip"
+		--frames ${PROFILE_FRAMES:-4300} --autoplay $drive > /dev/null 2>&1"
+	if [ "$game" != offroad ]; then
+		"$adb" shell "cd $dev && LLVM_PROFILE_FILE=$dev/raw/%m.profraw APPPLAY=1 PIN=1,2,3 DCSTHREAD=3 RASTERTHREAD=1 PALDISPLAY=1 \
+			RECOMP_DLL=./gen-$game.so JIT=1 DCSJIT=1 STATIC=2 DEFAULT_NV=1 STEADY=3 ./cruisn_headless --rom $zip.zip --ver $ver \
+			--frames ${PROFILE_APP_FRAMES:-10500} > /dev/null 2>&1"
+	fi
+	"$adb" shell "cd $dev && rm -f gen-$game.so $zip.zip"
 	rm -rf "$pgo/raw-$game"
 	"$adb" pull "$dev/raw/." "$pgo/raw-$game/" >/dev/null
 	"$tc/llvm-profdata" merge -o "$pgo/$ver.profdata" "$pgo/raw-$game"/*.profraw

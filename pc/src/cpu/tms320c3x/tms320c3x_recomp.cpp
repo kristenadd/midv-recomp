@@ -222,7 +222,7 @@ static void emit_block(std::string &o, const tms320c3x_device::RecompKey &k, con
 		else if (var && var[i]) { std::snprintf(line, sizeof(line), "\tc->%s(0x%04X0000u | (c->RMEM(0x%06X) & 0xffffu));   // (a word the settings' patches change)\n", kOpNames[op >> 21], op >> 16, k.pc + uint32_t(i)); o += line; }
 		else { std::snprintf(line, sizeof(line), "\tc->%s(0x%08Xu);\n", kOpNames[op >> 21], op); o += line; }
 		if (cls == kPure || i + 1 == n || (delay >= 0 && i > delay)) continue;
-		if (cls == kSpecial) { std::snprintf(line, sizeof(line), "\tif (pc != 0x%06X || (c->m_r[21].i32[0] & 0x100)) return nullptr;\n", next); o += line; }
+		if (cls == kSpecial) { std::snprintf(line, sizeof(line), c3x_keeps_repeat(op) ? "\tif (pc != 0x%06X) return nullptr;\n" : "\tif (pc != 0x%06X || (c->m_r[21].i32[0] & 0x100)) return nullptr;\n", next); o += line; }
 		o += "\tif (ic <= 0) return nullptr;\n";
 	}
 	if (pending) { std::snprintf(line, sizeof(line), "\tic -= %d;\n", pending); o += line; }
@@ -340,7 +340,7 @@ static void emit_part(std::string &o, const tms320c3x_device::RecompKey &k, cons
 		else if (!last) put("\tif (to == %d) return;\n", i + 1);
 		if (last) { if (cls != kPure) o += "\treturn;\n"; continue; }
 		if (cls == kPure) continue;
-		if (cls == kSpecial) put("\tif (pc != 0x%06X || (c->m_r[21].i32[0] & 0x100)) return;\n", next);
+		if (cls == kSpecial) put(c3x_keeps_repeat(op) ? "\tif (pc != 0x%06X) return;\n" : "\tif (pc != 0x%06X || (c->m_r[21].i32[0] & 0x100)) return;\n", next);
 		o += "\tif (ic <= 0) return;\n";
 	}
 	if (delay >= 0)

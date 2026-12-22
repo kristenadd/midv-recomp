@@ -1268,8 +1268,11 @@ uint32_t tms320c3x_device::jit_compile(uint32_t pc, bool ahead, bool single)
 		{
 			e.b({0x81, 0xBB}); e.d(pc_off); e.d(next);         // cmp dword [rbx + pc], next
 			e.b({0x0F, 0x85}); exits.push_back(e.p); e.d(0);   // jne out     (an interrupt was taken)
-			e.b({0xF6, 0x83}); e.d(st_off + 1); e.b({0x01});   // test byte [rbx + ST + 1], 1      (RM is bit 8)
-			e.b({0x0F, 0x85}); exits.push_back(e.p); e.d(0);   // jnz out     (repeat mode: the run loop's test decides)
+			if (!jit_keeps_repeat(op))
+			{
+				e.b({0xF6, 0x83}); e.d(st_off + 1); e.b({0x01});   // test byte [rbx + ST + 1], 1      (RM is bit 8)
+				e.b({0x0F, 0x85}); exits.push_back(e.p); e.d(0);   // jnz out     (repeat mode: the run loop's test decides)
+			}
 		}
 		e.b({0x83, 0xBB}); e.d(ic_off); e.b({0x00});           // cmp dword [rbx + icount], 0
 		e.b({0x0F, 0x8E}); exits.push_back(e.p); e.d(0);       // jle out     (the time slice was ended)

@@ -1018,4 +1018,8 @@ private:
 	void copy_screen_rows(int from, int to, int page);
 	std::vector<uint32_t> m_pal_snap[2];          // the palette at the end of the last two frames (raster_thread)
 	uint32_t m_frame_end_at[2] = {0, 0};          // ...and their FrameEnd commands' place in the queue
+	bool m_frame_differs = true;                  // (the rasteriser's thread) a pixel of m_frame changed since it was last handed on
+	uint64_t m_pal_gen = 1;                       // palette writes (m_palette_rgb's version)
+	uint64_t m_pal_snap_gen[2] = {0, 0};          // ...the version in each of m_pal_snap
+	uint64_t m_pal_handed_gen = 0;                // (the rasteriser's thread) the version last handed to on_frame_ready
 };

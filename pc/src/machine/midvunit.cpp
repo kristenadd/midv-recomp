@@ -139,6 +139,7 @@ MidVUnit::MidVUnit()
 	m_nvram.assign(0x2000, 0xffffffffu);   // NVRAM default: all ones
 	m_paletteram.assign(0x8000, 0);
 	m_palette_rgb.assign(0x8000, 0);
+	m_pal_gen++;
 	m_videoram.assign(0x80000, 0);
 	m_textureram.assign(0x400000, 0);
 	m_frame.assign(FRAME_STRIDE * 512, 0);
@@ -1383,6 +1384,7 @@ void MidVUnit::palette_write(uint32_t index, uint32_t data)
 	}
 	m_paletteram[index] = data;
 	m_palette_rgb[index] = (uint32_t(pal5(data >> 10)) << 16) | (uint32_t(pal5(data >> 5)) << 8) | pal5(data);
+	m_pal_gen++;
 }
 
 uint32_t MidVUnit::io_read(offs_t addr)
@@ -2444,8 +2446,14 @@ void MidVUnit::copy_screen_rows(int from, int to, int page)
 	{
 		uint32_t *dst = &m_frame[size_t(y) * FRAME_STRIDE];
 		const uint16_t *src = base + size_t(y) * 512;
+		uint32_t diff = 0;
 		for (int x = 0; x < m_vis_w; x++)
-			dst[x] = src[x] & 0x7fff;
+		{
+			const uint32_t v = src[x] & 0x7fff;
+			diff |= dst[x] ^ v;
+			dst[x] = v;
+		}
+		m_frame_differs |= diff != 0;
 	}
 }
 
@@ -2795,7 +2803,7 @@ void MidVUnit::frame_sync()
 void MidVUnit::raster_run(const RasterCmd &c)
 {
 	if (c.kind == RasterCmd::Quad) draw_quad(c.q);
-	else if (c.kind == RasterCmd::Pin) os::pin_thread_to_core(c.page);
+	else if (c.kind == RasterCmd::Pin) { os::pin_thread_to_core(c.page); os::thread_raise_priority(); }
 	else if (c.kind == RasterCmd::Rows) copy_screen_rows(c.from, c.to, c.page);
 	else
 	{
@@ -2807,7 +2815,16 @@ void MidVUnit::raster_run(const RasterCmd &c)
 			for (int x = 0; x < m_vis_w; x++)
 				row[x] = pal[row[x] & 0x7fff];
 		}
-		if (on_frame_ready) on_frame_ready(m_frame.data(), m_vis_w, m_vis_h, pal);
+		// handed on only when it changed: rows copied this frame, or the palette not the one last handed on (a fade). The
+		// game makes a new picture every second vertical blank in a race - handing on the same one again had the Android
+		// program swap the display's buffer 58 times a second, and each swap costs the emulation's cores time.
+		const uint64_t gen = m_pal_snap_gen[c.page & 1];
+		if (on_frame_ready && (m_frame_differs || gen != m_pal_handed_gen))
+		{
+			on_frame_ready(m_frame.data(), m_vis_w, m_vis_h, pal);
+			m_pal_handed_gen = gen;
+			m_frame_differs = false;
+		}
 	}
 }
 
@@ -3048,7 +3065,12 @@ bool MidVUnit::run_frame()
 		//  frames are in its queue)
 		const int k = int(m_frame_count & 1);
 		m_raster->wait_for(m_frame_end_at[k]);
-		m_pal_snap[k].assign(m_palette_rgb.begin(), m_palette_rgb.end());
+		// (copied only when the palette changed since this snapshot was taken)
+		if (m_pal_snap_gen[k] != m_pal_gen || m_pal_snap[k].size() != m_palette_rgb.size())
+		{
+			m_pal_snap[k].assign(m_palette_rgb.begin(), m_palette_rgb.end());
+			m_pal_snap_gen[k] = m_pal_gen;
+		}
 		RasterCmd c; c.kind = RasterCmd::FrameEnd; c.page = uint8_t(k);
 		m_frame_end_at[k] = m_raster->push(c);
 		return m_video_changed;

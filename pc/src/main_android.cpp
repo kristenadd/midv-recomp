@@ -41,6 +41,8 @@
 
 #include "audio/dcs.h"
 #include "machine/midvunit.h"
+#include "machine/offroad_pilot.h"
+#include "machine/telemetry.h"
 #include "machine/recomp_module.h"
 #include "platform/os.h"
 
@@ -122,10 +124,29 @@ std::mutex g_pic_mx;
 Picture g_pic[3];                // the newest, the one being shown, a free one
 int g_pic_newest = -1, g_pic_shown = -1;
 std::condition_variable g_pic_cv;
+std::atomic<bool> g_norender{false};   // (launch extra norender=1, tests: nothing drawn - what the picture costs the machine)
+std::atomic<int> g_rmode{0};   // (launch extra rmode, tests: 1 a new picture only cleared and swapped, 2 uploaded and drawn, not swapped)
+// Behind: the emulation has fallen behind the sound (the main loop sets it when less than 40 ms of sound is queued).
+// Every picture handed to the display wakes the system's compositor at a high priority on any core, and the cost to
+// the emulation's cores is about a tenth of Off Road Challenge's heaviest frames. While behind, only every second new
+// picture is shown, until the emulation has caught up - the game's speed and its sound stay exact; the display's rate
+// drops for those moments only. (The Cruis'n games keep enough room that it does not happen there.)
+std::atomic<bool> g_behind{false};
+std::atomic<uint32_t> g_skipped{0};
+std::atomic<uint32_t> g_handed{0};   // (pictures handed over by the rasteriser, for the log)
+// The window's buffer: RGB565 at the panel's size (hwscale, the default). The display's hardware composes a buffer of
+// the panel's size itself (a smaller one, to be scaled, it leaves to the GPU, measured: SurfaceFlinger's CLIENT
+// composition); a 32-bit one had it read 5 MB 63.65 times a second, and that memory traffic took part of Off Road
+// Challenge's frames. RGB565 loses nothing: the V-Unit's palette has 5 bits a channel.
+// (launch extra hwscale=0: a 32-bit buffer, as before)
+std::atomic<bool> g_hwscale{true};
+int kBufW = 1280, kBufH = 960;   // (the display's hardware composes a buffer of the panel's size only: any scaling is the GPU's)
+bool g_buf565 = true;   // (launch extras buf=<w>x<h> and fmt=565|8888, tests: which buffers the display's hardware composes)
 
 void on_frame(const uint32_t *frame, int w, int h, const uint32_t *pal)
 {
 	// (the rasteriser's thread: into a buffer neither newest nor shown)
+	g_handed.fetch_add(1);
 	int slot;
 	{
 		std::lock_guard<std::mutex> g(g_pic_mx);
@@ -163,28 +184,30 @@ void main() {
 	v_uv = vec2(p.x, 1.0 - p.y);
 	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 })";
-// bilinear, from four palette lookups (the indices cannot be filtered: the colours are)
-const char *kFragment = R"(#version 300 es
+// Two passes: the palette looked up once per game pixel into a colour texture of the game's size (kPalette), then that
+// texture drawn over the panel with the GPU's own bilinear filtering (kScale). A single pass that filtered four looked-up
+// colours per panel pixel fetched eight texels a pixel - the GPU's memory traffic slowed the emulation's cores (Off
+// Road Challenge lost a tenth of its frames to it).
+const char *kPalette = R"(#version 300 es
 precision highp float;
 precision highp int;
 precision highp usampler2D;
 uniform usampler2D u_idx;
 uniform sampler2D u_pal;
-uniform vec2 u_size;
+uniform int u_flip;   // the picture's height when drawn into the window (its rows from the bottom), else 0
+out vec4 o_col;
+void main() {
+	ivec2 p = ivec2(gl_FragCoord.xy);
+	if (u_flip > 0) p.y = u_flip - 1 - p.y;
+	uint i = texelFetch(u_idx, p, 0).r & 0x7fffu;
+	o_col = vec4(texelFetch(u_pal, ivec2(int(i & 255u), int(i >> 8u)), 0).bgr, 1.0);
+})";
+const char *kScale = R"(#version 300 es
+precision mediump float;
+uniform sampler2D u_rgb;
 in vec2 v_uv;
 out vec4 o_col;
-vec3 px(ivec2 p) {
-	p = clamp(p, ivec2(0), ivec2(u_size) - 1);
-	uint i = texelFetch(u_idx, p, 0).r & 0x7fffu;
-	return texelFetch(u_pal, ivec2(int(i & 255u), int(i >> 8u)), 0).bgr;
-}
-void main() {
-	vec2 t = v_uv * u_size - 0.5;
-	ivec2 b = ivec2(floor(t));
-	vec2 f = fract(t);
-	vec3 c = mix(mix(px(b), px(b + ivec2(1, 0)), f.x), mix(px(b + ivec2(0, 1)), px(b + ivec2(1, 1)), f.x), f.y);
-	o_col = vec4(c, 1.0);
-})";
+void main() { o_col = texture(u_rgb, v_uv); })";
 
 GLuint compile(GLenum type, const char *src)
 {
@@ -202,16 +225,34 @@ void render_thread()
 	os::pin_thread_to_core(0);   // (the emulation's threads have cores 1-3)
 	EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	eglInitialize(dpy, nullptr, nullptr);
-	const EGLint cfg_attr[] = {EGL_RENDERABLE_TYPE, 0x40 /* EGL_OPENGL_ES3_BIT */, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-	                           EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
-	EGLConfig cfg;
+	const bool hw = g_hwscale.load();
+	const EGLint cfg8[] = {EGL_RENDERABLE_TYPE, 0x40 /* EGL_OPENGL_ES3_BIT */, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+	                       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+	const EGLint cfg565[] = {EGL_RENDERABLE_TYPE, 0x40, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+	                         EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 6, EGL_BLUE_SIZE, 5, EGL_ALPHA_SIZE, 0, EGL_NONE};
+	EGLConfig cfg = nullptr;
 	EGLint n = 0;
-	eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n);
+	if (hw && g_buf565)
+	{
+		// (exactly 5-6-5: eglChooseConfig sorts deeper ones first)
+		EGLConfig all[64];
+		eglChooseConfig(dpy, cfg565, all, 64, &n);
+		for (EGLint i = 0; i < n && !cfg; i++)
+		{
+			EGLint r = 0, g = 0, b = 0, a = 0;
+			eglGetConfigAttrib(dpy, all[i], EGL_RED_SIZE, &r); eglGetConfigAttrib(dpy, all[i], EGL_GREEN_SIZE, &g);
+			eglGetConfigAttrib(dpy, all[i], EGL_BLUE_SIZE, &b); eglGetConfigAttrib(dpy, all[i], EGL_ALPHA_SIZE, &a);
+			if (r == 5 && g == 6 && b == 5 && a == 0) cfg = all[i];
+		}
+	}
+	if (!cfg) eglChooseConfig(dpy, cfg8, &cfg, 1, &n);
+	EGLint native_format = 0;
+	eglGetConfigAttrib(dpy, cfg, EGL_NATIVE_VISUAL_ID, &native_format);
 	const EGLint ctx_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
 	EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
 	EGLSurface surf = EGL_NO_SURFACE;
-	GLuint prog = 0, tex_idx = 0, tex_pal = 0, vao = 0;
-	GLint u_size = -1;
+	GLint u_flip = -1;
+	GLuint prog = 0, prog_scale = 0, tex_idx = 0, tex_pal = 0, tex_rgb = 0, fbo = 0, vao = 0;
 	int sw = 0, sh = 0;
 	uint64_t shown_seq = 0;
 	int tw = 0, th = 0;
@@ -223,6 +264,7 @@ void render_thread()
 			if (surf != EGL_NO_SURFACE) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroySurface(dpy, surf); surf = EGL_NO_SURFACE; }
 			if (g_window)
 			{
+				if (hw) ANativeWindow_setBuffersGeometry(g_window, kBufW, kBufH, native_format);
 				surf = eglCreateWindowSurface(dpy, cfg, g_window, nullptr);
 				eglMakeCurrent(dpy, surf, surf, ctx);
 				eglSwapInterval(dpy, 1);
@@ -232,12 +274,19 @@ void render_thread()
 				{
 					prog = glCreateProgram();
 					glAttachShader(prog, compile(GL_VERTEX_SHADER, kVertex));
-					glAttachShader(prog, compile(GL_FRAGMENT_SHADER, kFragment));
+					glAttachShader(prog, compile(GL_FRAGMENT_SHADER, kPalette));
 					glLinkProgram(prog);
 					glUseProgram(prog);
 					glUniform1i(glGetUniformLocation(prog, "u_idx"), 0);
 					glUniform1i(glGetUniformLocation(prog, "u_pal"), 1);
-					u_size = glGetUniformLocation(prog, "u_size");
+					u_flip = glGetUniformLocation(prog, "u_flip");
+					prog_scale = glCreateProgram();
+					glAttachShader(prog_scale, compile(GL_VERTEX_SHADER, kVertex));
+					glAttachShader(prog_scale, compile(GL_FRAGMENT_SHADER, kScale));
+					glLinkProgram(prog_scale);
+					glUseProgram(prog_scale);
+					glUniform1i(glGetUniformLocation(prog_scale, "u_rgb"), 2);
+					glGenFramebuffers(1, &fbo);
 					glGenVertexArrays(1, &vao);
 					glGenTextures(1, &tex_idx);
 					glGenTextures(1, &tex_pal);
@@ -248,7 +297,7 @@ void render_thread()
 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 					glActiveTexture(GL_TEXTURE0);
 				}
-				LOG("display %dx%d", sw, sh);
+				LOG("display %dx%d, the window's buffer %s", sw, sh, hw ? (g_buf565 ? "RGB565" : "32-bit, its size set") : "32-bit");
 			}
 		}
 		if (surf == EGL_NO_SURFACE) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
@@ -258,6 +307,23 @@ void render_thread()
 			std::unique_lock<std::mutex> lk(g_pic_mx);
 			g_pic_cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return (g_pic_newest >= 0 && g_pic[g_pic_newest].seq != shown_seq) || g_quit.load(); });
 			if (g_pic_newest >= 0 && g_pic[g_pic_newest].seq != shown_seq) { slot = g_pic_newest; g_pic_shown = slot; }
+		}
+		if (g_norender.load())
+		{
+			if (slot >= 0) { std::lock_guard<std::mutex> g(g_pic_mx); g_pic_shown = -1; }
+			continue;
+		}
+		// Only a new picture is drawn and handed to the display (the game makes one every second refresh): the panel keeps
+		// showing the last one meanwhile. Drawing and composing every refresh cost Off Road Challenge, whose code is the
+		// most sensitive to the memory traffic of the GPU and the compositor, about a tenth of its main CPU's time.
+		if (slot < 0 && tw > 0) continue;
+		if (g_rmode.load() == 1)
+		{
+			if (slot >= 0) { std::lock_guard<std::mutex> g(g_pic_mx); g_pic_shown = -1; }
+			if (slot < 0) continue;
+			glViewport(0, 0, sw, sh); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); eglSwapBuffers(dpy, surf);
+			tw = 1;
+			continue;
 		}
 		if (slot >= 0)
 		{
@@ -272,6 +338,21 @@ void render_thread()
 				glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16UI, p.w, p.h);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				// the colour texture of the game's size, the palette pass's target
+				if (tex_rgb) glDeleteTextures(1, &tex_rgb);
+				glGenTextures(1, &tex_rgb);
+				glActiveTexture(GL_TEXTURE2);
+				glBindTexture(GL_TEXTURE_2D, tex_rgb);
+				glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, p.w, p.h);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_rgb, 0);
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+				glActiveTexture(GL_TEXTURE0);
+				glBindTexture(GL_TEXTURE_2D, tex_idx);
 				tw = p.w; th = p.h;
 			}
 			glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
@@ -281,12 +362,27 @@ void render_thread()
 			glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 128, GL_RGBA, GL_UNSIGNED_BYTE, p.pal.data());
 			glActiveTexture(GL_TEXTURE0);
+			// the palette pass, at the game's size: into the window itself (hwscale), or into the colour texture
+			const bool direct = hw && kBufW == tw && kBufH == th;   // (the buffer is the picture's size: drawn into it)
+			glBindFramebuffer(GL_FRAMEBUFFER, direct ? 0 : fbo);
+			glViewport(0, 0, tw, th);
+			glUseProgram(prog);
+			glUniform1i(u_flip, hw && kBufW == tw && kBufH == th ? th : 0);
+			glBindVertexArray(vao);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+			glBindFramebuffer(GL_FRAMEBUFFER, 0);
 			shown_seq = p.seq;
 			{
 				std::lock_guard<std::mutex> g(g_pic_mx);
 				g_pic_shown = -1;   // (copied to the GPU: free again)
 			}
 		}
+		if (hw && kBufW == tw && kBufH == th)
+		{
+			if (slot >= 0) eglSwapBuffers(dpy, surf);
+			continue;
+		}
+		// (below: the colour texture over the window; a picture drawn while behind may stay unshown, see g_behind)
 		// the arcade monitor's 4:3 in the middle (the cabinet's panel is 4:3 itself)
 		int vw = sw, vh = sw * 3 / 4;
 		if (vh > sh) { vh = sh; vw = sh * 4 / 3; }
@@ -296,12 +392,15 @@ void render_thread()
 		if (tw > 0)
 		{
 			glViewport((sw - vw) / 2, (sh - vh) / 2, vw, vh);
-			glUseProgram(prog);
-			glUniform2f(u_size, float(tw), float(th));
+			glUseProgram(prog_scale);
 			glBindVertexArray(vao);
 			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 		}
-		eglSwapBuffers(dpy, surf);
+		static bool shown_last = false;
+		bool present = g_rmode.load() != 2;
+		if (present && slot >= 0 && g_behind.load() && shown_last) { present = false; g_skipped.fetch_add(1); }
+		if (slot >= 0) shown_last = present;
+		if (present) eglSwapBuffers(dpy, surf); else glFinish();
 	}
 	if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
 	eglDestroyContext(dpy, ctx);
@@ -318,6 +417,7 @@ struct Sound
 	double pos = 0.0;                             // (the callback's) fraction between tail and tail + 1
 	AAudioStream *stream = nullptr;
 	int out_rate = 48000;
+	std::atomic<uint32_t> starved{0};             // (the callback's, for the log) output frames with no sound to play
 
 	void push(const int16_t *b, int n, double rate)
 	{
@@ -347,6 +447,7 @@ struct Sound
 		for (int32_t i = 0; i < frames; i++)
 		{
 			int16_t v = 0;
+			if (step > 0 && h - t < 2) s->starved.fetch_add(1, std::memory_order_relaxed);
 			if (step > 0 && h - t >= 2)
 			{
 				const double a = s->ring[t & (kRing - 1)], b = s->ring[(t + 1) & (kRing - 1)];
@@ -560,7 +661,11 @@ void android_main(android_app *app)
 	g_app = app;
 	app->onAppCmd = on_command;
 	app->onInputEvent = on_input;
-	os::pin_thread_to_core(1);
+	// the cores (launch extra cores=<main>,<rasteriser>,<sound>, tests; the picture's thread takes core 0)
+	int core_main = 1, core_raster = 2, core_dcs = 3;
+	if (const std::string c = intent_option("cores"); !c.empty()) std::sscanf(c.c_str(), "%d,%d,%d", &core_main, &core_raster, &core_dcs);
+	os::pin_thread_to_core(core_main);
+	os::thread_raise_priority();
 	const std::string data = app->activity->internalDataPath ? app->activity->internalDataPath : "/data/local/tmp";
 	g_floors_path = data + "/pedals.txt";
 
@@ -608,6 +713,11 @@ void android_main(android_app *app)
 	}
 	LOG("ROM set %s", rom.c_str());
 
+	g_norender.store(intent_option("norender") == "1");
+	g_rmode.store(std::atoi(intent_option("rmode").c_str()));
+	g_hwscale.store(intent_option("hwscale") != "0");
+	if (const std::string b = intent_option("buf"); !b.empty()) std::sscanf(b.c_str(), "%dx%d", &kBufW, &kBufH);
+	if (intent_option("fmt") == "8888") g_buf565 = false;
 	std::thread renderer(render_thread);
 	start_cabinet();
 
@@ -626,10 +736,10 @@ void android_main(android_app *app)
 		m->rom_patches.world_garage_timeout = true;
 		m->cpu_debug().jit_enabled = true;
 		m->raster_thread = true;
-		m->raster_core = 2;
+		m->raster_core = core_raster;
 		m->palette_on_display = true;
 		m->dcs_thread = 3;
-		m->dcs_core = 3;
+		m->dcs_core = core_dcs;
 		m->on_frame_ready = on_frame;
 		m->reset();
 		// (Off Road Challenge's waits are found by the reset's hooks: its native schedule only now - asked before the
@@ -664,26 +774,50 @@ void android_main(android_app *app)
 	const bool autoplay = intent_option("autoplay") == "1";
 	uint64_t played = 0;
 	uint64_t frames = 0, slow = 0;
+	// (launch extra queue=<ms>, tests: the sound queued ahead)
+	double queue_s = 0.08;
+	if (const int qm = std::atoi(intent_option("queue").c_str()); qm >= 20 && qm <= 500) queue_s = qm / 1000.0;
 	double stat_t = os::seconds(), stat_emu = 0.0, stat_worst = 0.0;
 	while (!g_quit.load())
 	{
 		read_events(g_paused.load());
 		if (g_paused.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
 		const double q = g_sound.queued_seconds();
-		if (q >= 0.08) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+		if (q >= queue_s) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+		// (behind from below half the queue until seven eighths of it again: see g_behind)
+		if (q >= 0 && q < queue_s * 0.5) g_behind.store(true);
+		else if (q >= queue_s * 0.875) g_behind.store(false);
 		controls.apply(*m, dsw);
 		if (autoplay)
 		{
 			const uint64_t f = played++;
-			if (f % 600 >= 30 && f % 600 < 40) m->inputs.in0 &= uint16_t(~in0bit::COIN1);
-			if (f % 180 >= 100 && f % 180 < 110) m->inputs.in0 &= uint16_t(~in0bit::START);
-			if (f > 200) m->inputs.accel = 255;
-			if (f > 200) m->inputs.gear = 3;   // (Off Road's manual gearbox: a gear that moves the truck)
+			if (offroad)
+			{
+				// Off Road Challenge driven as the headless tool's AUTOPILOT does (machine/offroad_pilot.h): the automatic
+				// gearbox chosen, the truck steered along the opponents' trail - races as a player drives them
+				static OffroadPilot pilot;
+				if (m->ram_peek(0x1C0DC) != 3) m->ram_poke(0x1BED0, 2);
+				if (!pilot.step(*m, m->inputs.wheel, m->inputs.accel, m->inputs.brake, 1))
+				{
+					if (f % 600 >= 30 && f % 600 < 40) m->inputs.in0 &= uint16_t(~in0bit::COIN1);
+					if (f % 180 >= 100 && f % 180 < 110) m->inputs.in0 &= uint16_t(~in0bit::START);
+				}
+			}
+			else
+			{
+				if (f % 600 >= 30 && f % 600 < 40) m->inputs.in0 &= uint16_t(~in0bit::COIN1);
+				if (f % 180 >= 100 && f % 180 < 110) m->inputs.in0 &= uint16_t(~in0bit::START);
+				if (f > 200) m->inputs.accel = 255;
+			}
 		}
 		const double t0 = os::seconds();
 		m->run_frame();
 		const double dt = os::seconds() - t0;
 		stat_emu += dt; stat_worst = std::max(stat_worst, dt);
+		if (dt > 0.06)
+		{
+			LOG("frame %llu took %.1f ms (game state %u)", (unsigned long long)played, dt * 1000.0, unsigned(m->ram_peek(0x1C0DC)));
+		}
 		frames++;
 		if (dt > 1.0 / m->refresh_hz()) slow++;
 		if (m->cpu_debug().recomp_stopped)
@@ -693,8 +827,8 @@ void android_main(android_app *app)
 		}
 		if (os::seconds() - stat_t >= 10.0)
 		{
-			LOG("%llu frames: emulation %.2f ms a frame on average, slowest %.2f ms, %llu over the frame's time; sound queued %.0f ms",
-			    (unsigned long long)frames, stat_emu * 1000.0 / double(std::max<uint64_t>(frames, 1)), stat_worst * 1000.0, (unsigned long long)slow, q * 1000.0);
+			LOG("%llu frames: emulation %.2f ms a frame on average, slowest %.2f ms, %llu over the frame's time; sound queued %.0f ms; %u new pictures, %u not shown; %u ms without sound",
+			    (unsigned long long)frames, stat_emu * 1000.0 / double(std::max<uint64_t>(frames, 1)), stat_worst * 1000.0, (unsigned long long)slow, q * 1000.0, g_handed.exchange(0), g_skipped.exchange(0), unsigned(g_sound.starved.exchange(0) * 1000ull / unsigned(std::max(g_sound.out_rate, 1))));
 			frames = slow = 0; stat_emu = stat_worst = 0.0; stat_t = os::seconds();
 		}
 	}

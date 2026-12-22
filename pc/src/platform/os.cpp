@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -100,8 +101,12 @@ void thread_raise_priority()
 {
 #if defined(__APPLE__)
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__ANDROID__)
+	// an app may raise its own threads to the display's level (nice -8, Android's THREAD_PRIORITY_URGENT_DISPLAY) without
+	// a permission: the emulation's threads then lose their cores less often to the system's work
+	setpriority(PRIO_PROCESS, 0, -8);
 #else
-	// (raising a thread above the default needs privileges on Linux and Android: the audio thread there is the system's own)
+	// (raising a thread above the default needs privileges on Linux)
 #endif
 }
 void timer_resolution_fine() {}

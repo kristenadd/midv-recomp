@@ -13,6 +13,12 @@
 enum { TMS320C3X_IRQ0 = 0, TMS320C3X_IRQ1, TMS320C3X_IRQ2, TMS320C3X_IRQ3 };
 
 
+// A special instruction (tms320c3x_device::jit_class) that names only RC or BK: it neither begins, moves nor ends a
+// repeat block nor takes an interrupt, so a block goes on after it in repeat mode as well. (Cruis'n USA's polygon loops
+// count RC down themselves where they skip a polygon: each such polygon ended its block there and the rest ran as a
+// part.)
+inline bool c3x_keeps_repeat(uint32_t op) { const uint32_t d = (op >> 16) & 31; return op >> 24 < 0x60 && (d == 27 || d == 19); }
+
 class tms320c3x_device
 {
 	template <unsigned> friend struct c3x_recomp_part;   // (the recompiled blocks: the handlers and the registers)
@@ -908,6 +914,7 @@ protected:
 	static int recomp_exits(uint32_t pc, uint32_t count, const uint32_t *words, uint32_t out[2]);   // where a block goes on (fixed addresses)
 	enum { kPure, kMemory, kSpecial, kFlow };
 	static int jit_class(uint32_t op);
+	static bool jit_keeps_repeat(uint32_t op) { return c3x_keeps_repeat(op); }
 	static const uint32_t *jit_conditions();              // the condition table (flags -> conditions that hold)
 
 	static void (tms320c3x_device::*const s_tms320c3x_ops[])(uint32_t op);
