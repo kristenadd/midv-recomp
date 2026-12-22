@@ -11,9 +11,15 @@
 // that the result and the latched flags are the instructions'. A routine runs here only when all of it fits into what is
 // left of the time slice; otherwise the program's own code runs, as before.
 //
+// Loops (Off Road Challenge's texture loading): a repeat's passes from its first instruction on, as many as there are and
+// the time slice has room for; the slice ends at the instruction boundary the interpreter's would, and the program's code
+// runs whatever pass does not fit. Their writes to a device (the texture memory) are handed to it in runs of consecutive
+// words (bus_t::slow_write_block): written one by one, through the machine's bus, they were most of the loops' time.
+//
 // native_check: every call is run twice - the program's code first, through the interpreter, then the routine here from
 // the same state - and the registers, the cycle count and the memory both wrote are compared (native_mismatch counts
-// differences, the first ones are printed). The headless tool: NATIVECHECK=1; NATIVE=0 turns the routines off.
+// differences, the first ones are printed; a loop: the routine here first, then the program's code for as many
+// cycles). The headless tool: NATIVECHECK=1; NATIVE=0 turns the routines off.
 //
 // (Included at the end of tms320c3x.cpp, where the handlers' macros are defined; not part of the recompiled program's
 // copy of the core.)
@@ -25,10 +31,16 @@
 #define C3X_NATIVE_HASH_OR_SPAWN 0x59EE00EFF418EC6Dull
 #define C3X_NATIVE_HASH_OR_SLEEP2 0x1DFF492D773AFFB2ull
 #define C3X_NATIVE_HASH_OR_SLEEP1 0x3E53571474D3B561ull
+#define C3X_NATIVE_HASH_OR_UNPACK 0x8FA40AC895620CABull
+#define C3X_NATIVE_HASH_OR_PACK 0x960C80B72BD2228Eull
+#define C3X_NATIVE_HASH_OR_EXPAND 0xE5DA68E22634CAE4ull
+#define C3X_NATIVE_HASH_OR_STRING 0xEFBB5369974899ADull
 
 namespace {
-struct C3xNativeRoutine { const char *name; uint32_t words; uint64_t hash; int cycles; };
-// (kind 1..: the words of the routine from its first instruction and their FNV-1a hash; the cycles it takes)
+struct C3xNativeRoutine { const char *name; uint32_t words; uint64_t hash; int cycles; uint32_t hook = 0; bool loop = false; int out = 0, out_words = 0; };
+// (kind 1..: the words of the routine from its first instruction and their FNV-1a hash; the cycles it takes. A loop: the
+// hook is `hook` words on, at the first instruction of a repeat's body, `cycles` are one pass of it (1: a single
+// instruction repeated, RPTS), and it writes `out_words` words a pass from the address in register `out` on)
 const C3xNativeRoutine kNativeRoutines[] = {
 	{nullptr, 0, 0, 0},
 	{"INITMAT", 17, C3X_NATIVE_HASH_INITMAT, 17},
@@ -40,6 +52,16 @@ const C3xNativeRoutine kNativeRoutines[] = {
 	{"process: new", 31, C3X_NATIVE_HASH_OR_SPAWN, 32},
 	{"process: sleep", 5, C3X_NATIVE_HASH_OR_SLEEP2, 5},
 	{"process: sleep (first)", 5, C3X_NATIVE_HASH_OR_SLEEP1, 5},
+	// Off Road Challenge (1.63): the two loops that write a track's textures - a word of the unpacked data as two texels,
+	// and two bytes of the decoded data as one texel (the words hashed: from the loop's set-up to the body's end)
+	{"textures: unpack (loop)", 16, C3X_NATIVE_HASH_OR_UNPACK, 5, 11, true, TMR_AR1, 2},
+	{"textures: pack (loop)", 12, C3X_NATIVE_HASH_OR_PACK, 4, 8, true, TMR_AR3, 1},
+	// ...and the repeated single instructions that fill their buffers: the run-length expander's copy and fill, the
+	// dictionary decoder's two copies of a string
+	{"textures: expand, copy (loop)", 25, C3X_NATIVE_HASH_OR_EXPAND, 1, 12, true, TMR_AR0, 1},
+	{"textures: expand, fill (loop)", 25, C3X_NATIVE_HASH_OR_EXPAND, 1, 21, true, TMR_AR0, 1},
+	{"textures: decode, string (loop)", 16, C3X_NATIVE_HASH_OR_STRING, 1, 6, true, TMR_AR7, 1},
+	{"textures: decode, string 2 (loop)", 16, C3X_NATIVE_HASH_OR_STRING, 1, 13, true, TMR_AR7, 1},
 };
 constexpr int kNativeKinds = int(sizeof(kNativeRoutines) / sizeof(kNativeRoutines[0]));
 }
@@ -74,9 +96,9 @@ int tms320c3x_device::native_install()
 		{
 			if (native_hash(a, r.words) != r.hash) continue;
 			bool hooked = false;
-			for (uint32_t h : hook_pc) hooked |= h == a;
+			for (uint32_t h : hook_pc) hooked |= h == a + r.hook;
 			if (hooked) break;   // (the machine has a hook of its own there: its hook stays)
-			hook_pc[kNativeFirst + found] = a;
+			hook_pc[kNativeFirst + found] = a + r.hook;
 			native_kind[kNativeFirst + found] = uint8_t(kind);
 			found++;
 			break;
@@ -285,13 +307,233 @@ int tms320c3x_device::native_or_sleep(uint32_t entry, uint32_t slot)
 	return 5;
 }
 
+// A write of a hand-written loop: to a page with a fast write pointer at once, to another (a device's) together with
+// the next ones to the addresses after it, through the bus's slow_write_block. A read of the page the waiting writes
+// are for hands them on first. (The order of the device's writes is the program's; nothing else runs in between.)
+void tms320c3x_device::native_flush(NativeWrites &r)
+{
+	if (!r.n) return;
+	m_bus->slow_write_block(m_bus->ctx, r.at, r.w, r.n);
+	const uint32_t page = r.at >> PAGE_SHIFT;
+	if (m_jit_codepage[page]) { m_jit_pagegen[page] += r.n; if (m_jit_pagegen[page] == 0) m_jit_pagegen[page] = 1; }
+	r.n = 0;
+}
+
+void tms320c3x_device::native_put(NativeWrites &r, uint32_t addr, uint32_t v)
+{
+	addr &= 0xffffff;
+	if (r.n && (addr != r.at + r.n || r.n == 256 || ((addr ^ r.at) >> PAGE_SHIFT) != 0)) native_flush(r);
+	if (m_bus->wpage[addr >> PAGE_SHIFT] || !m_bus->slow_write_block) { WMEM(addr, v); return; }
+	if (!r.n) r.at = addr;
+	r.w[r.n++] = v;
+}
+
+uint32_t tms320c3x_device::native_get(NativeWrites &r, uint32_t addr)
+{
+	if (r.n && ((addr & 0xffffff) >> PAGE_SHIFT) == (r.at >> PAGE_SHIFT)) native_flush(r);
+	return RMEM(addr);
+}
+
+// Off Road Challenge: the repeat block that writes a word of the unpacked textures as two texels, as many passes of it
+// as there are and the time slice has room for (5 cycles each). (STI R0,*AR1++ / LDI *AR0,R5 / LSH -16,R0 /
+// LDI *AR0++,R0 || STI R0,*AR1++ / LDI *AR0,R5.) The program counter is left where the interpreter's would be: after
+// the block when the slice ends there, at its beginning when the next pass does not fit (the program's code runs the
+// rest), after the block with the repeat mode ended when the count has run out. Returns the cycles taken.
+int tms320c3x_device::native_or_unpack(uint32_t entry)
+{
+	uint32_t r0 = IREG(TMR_R0), r5 = IREG(TMR_R5), ar0 = IREG(TMR_AR0), ar1 = IREG(TMR_AR1), c = 0;
+	int used = 0;
+	NativeWrites out;
+	for (;;)
+	{
+		native_put(out, ar1++, r0);
+		c = (r0 >> 15) & 1;
+		r0 >>= 16;
+		const uint32_t next = native_get(out, ar0++);
+		native_put(out, ar1++, r0);
+		r0 = next;
+		r5 = native_get(out, ar0);
+		used += 5;
+		m_pc = entry + 5;
+		if (m_icount - used <= 0) break;
+		if (int32_t(--IREG(TMR_RC)) < 0) { IREG(TMR_ST) &= ~RMFLAG; break; }
+		m_pc = entry;
+		if (m_icount - used < 5) break;
+	}
+	native_flush(out);
+	IREG(TMR_R0) = r0;
+	IREG(TMR_R5) = r5;
+	IREG(TMR_AR0) = ar0;
+	IREG(TMR_AR1) = ar1;
+	CLR_NZCVUF();
+	OR_NZ(r5);
+	IREG(TMR_ST) |= c;
+	return used;
+}
+
+// Off Road Challenge: the repeat block that puts two bytes of the decoded textures together into a texel, as many
+// passes as there are and fit (4 cycles each; see native_or_unpack). (LDI *AR4++,R0 || STI R0,*AR3++ /
+// LDI *AR4++,R1 / LSH 8,R1 / OR R1,R0.)
+int tms320c3x_device::native_or_pack(uint32_t entry)
+{
+	uint32_t r0 = IREG(TMR_R0), r1 = IREG(TMR_R1), ar3 = IREG(TMR_AR3), ar4 = IREG(TMR_AR4), c = 0;
+	int used = 0;
+	NativeWrites out;
+	for (;;)
+	{
+		const uint32_t lo = native_get(out, ar4++);
+		native_put(out, ar3++, r0);
+		r1 = native_get(out, ar4++);
+		c = (r1 >> 24) & 1;
+		r1 <<= 8;
+		r0 = lo | r1;
+		used += 4;
+		m_pc = entry + 4;
+		if (m_icount - used <= 0) break;
+		if (int32_t(--IREG(TMR_RC)) < 0) { IREG(TMR_ST) &= ~RMFLAG; break; }
+		m_pc = entry;
+		if (m_icount - used < 4) break;
+	}
+	native_flush(out);
+	IREG(TMR_R0) = r0;
+	IREG(TMR_R1) = r1;
+	IREG(TMR_AR3) = ar3;
+	IREG(TMR_AR4) = ar4;
+	CLR_NZCVUF();
+	OR_NZ(r0);
+	IREG(TMR_ST) |= c;
+	return used;
+}
+
+// A repeated single instruction (RPTS), as many passes as there are and the time slice has room for (1 cycle each):
+// `pass` is the instruction. At the end of the repeat what the run loop does there: the repeat mode and the delay it
+// put on interrupts end.
+template <class Pass> int tms320c3x_device::native_rpts(uint32_t entry, Pass pass)
+{
+	int used = 0;
+	for (;;)
+	{
+		pass();
+		used++;
+		m_pc = entry + 1;
+		if (m_icount - used <= 0) break;
+		if (int32_t(--IREG(TMR_RC)) < 0)
+		{
+			IREG(TMR_ST) &= ~RMFLAG;
+			if (m_delayed) { m_delayed = false; if (m_irq_pending) { m_irq_pending = false; check_irqs(); } }
+			break;
+		}
+		m_pc = entry;
+	}
+	return used;
+}
+
+// A loop's passes (the kinds marked loop); the cycles taken.
+int tms320c3x_device::native_loop(int kind, uint32_t entry)
+{
+	NativeWrites out;
+	int used = 0;
+	switch (kind)
+	{
+	case 8: return native_or_unpack(entry);
+	case 9: return native_or_pack(entry);
+	case 10:   // LDI *++AR2(1),R0 || STI R0,*AR0++(1)
+	case 11:   // STI R0,*AR0++(1)
+	{
+		uint32_t r0 = IREG(TMR_R0), ar2 = IREG(TMR_AR2), ar0 = IREG(TMR_AR0);
+		if (kind == 10) used = native_rpts(entry, [&] { const uint32_t v = native_get(out, ++ar2); native_put(out, ar0++, r0); r0 = v; });
+		else used = native_rpts(entry, [&] { native_put(out, ar0++, r0); });
+		native_flush(out);
+		IREG(TMR_R0) = r0; IREG(TMR_AR2) = ar2; IREG(TMR_AR0) = ar0;
+		return used;
+	}
+	case 12:
+	case 13:   // LDI *AR4++(1),R0 || STI R0,*AR7++(1)
+	{
+		uint32_t r0 = IREG(TMR_R0), ar4 = IREG(TMR_AR4), ar7 = IREG(TMR_AR7);
+		used = native_rpts(entry, [&] { const uint32_t v = native_get(out, ar4++); native_put(out, ar7++, r0); r0 = v; });
+		native_flush(out);
+		IREG(TMR_R0) = r0; IREG(TMR_AR4) = ar4; IREG(TMR_AR7) = ar7;
+		return used;
+	}
+	}
+	return 0;
+}
+
+// A loop's check (native_check): the routine here first, then the program's code from the same state for as many
+// cycles, and the two compared - the registers, the program counter and the memory the loop writes.
+bool tms320c3x_device::native_loop_checked(int kind, uint32_t entry)
+{
+	const C3xNativeRoutine &r = kNativeRoutines[kind];
+	const uint32_t out = IREG(r.out);
+	// (at most as many passes as the slice has room for, each writing one or two words)
+	const uint32_t words = (std::min(uint32_t(m_icount / r.cycles), IREG(TMR_RC) + 1u) + 1) * uint32_t(r.out_words);
+	std::vector<uint32_t> mem0(words), mem1(words);
+	for (uint32_t k = 0; k < words; k++) mem0[k] = RMEM(out + k);
+	tmsreg regs0[36], regs1[36];
+	std::copy(std::begin(m_r), std::end(m_r), regs0);
+	const int icount0 = m_icount;
+	const bool delayed0 = m_delayed, pending0 = m_irq_pending;
+	m_icount -= native_loop(kind, entry);
+	std::copy(std::begin(m_r), std::end(m_r), regs1);
+	const bool delayed1 = m_delayed, pending1 = m_irq_pending;
+	for (uint32_t k = 0; k < words; k++) mem1[k] = RMEM(out + k);
+	const int icount1 = m_icount;
+	const uint32_t pc1 = m_pc;
+	// the program's code, from the same state, for the same cycles (the run loop's step at the block's end included)
+	std::copy(regs0, regs0 + 36, std::begin(m_r));
+	for (uint32_t k = 0; k < words; k++) WMEM(out + k, mem0[k]);
+	m_icount = icount0;
+	m_pc = entry;
+	m_delayed = delayed0;
+	m_irq_pending = pending0;
+	const uint64_t delay_slots0 = jit_interp[5];
+	while (m_icount > icount1 || ((IREG(TMR_ST) & RMFLAG) && m_pc == IREG(TMR_RE) + 1 && m_icount > 0))
+	{
+		if ((IREG(TMR_ST) & RMFLAG) && m_pc == IREG(TMR_RE) + 1)
+		{
+			if (int32_t(--IREG(TMR_RC)) >= 0) m_pc = IREG(TMR_RS);
+			else { IREG(TMR_ST) &= ~RMFLAG; if (m_delayed) { m_delayed = false; if (m_irq_pending) { m_irq_pending = false; check_irqs(); } } }
+			continue;
+		}
+		execute_one();
+	}
+	jit_interp[5] = delay_slots0;
+	bool same = m_pc == pc1 && m_icount == icount1 && m_delayed == delayed1 && m_irq_pending == pending1;
+	for (int k = 0; k < TMR_R8 && same; k++) same = m_r[k].i32[0] == regs1[k].i32[0] && (k >= 8 || m_r[k].i32[1] == regs1[k].i32[1]);
+	uint32_t bad = ~0u;
+	for (uint32_t k = 0; k < words && bad == ~0u; k++) if (RMEM(out + k) != mem1[k]) bad = k;
+	same &= bad == ~0u;
+	if (!same && native_mismatch++ < 8)
+	{
+		std::fprintf(stderr, "NATIVE %s at %06X differs from the program's code: pc %06X / %06X, cycles %d / %d\n", r.name, entry, pc1, m_pc, icount0 - icount1, icount0 - m_icount);
+		for (int k = 0; k < TMR_R8; k++)
+			if (m_r[k].i32[0] != regs1[k].i32[0] || (k < 8 && m_r[k].i32[1] != regs1[k].i32[1]))
+				std::fprintf(stderr, "  register %d: %08X.%02X here, %08X.%02X the program's\n", k, regs1[k].i32[0], regs1[k].i32[1] & 0xff, m_r[k].i32[0], m_r[k].i32[1] & 0xff);
+		if (bad != ~0u) std::fprintf(stderr, "  memory %06X: %08X here, %08X the program's\n", out + bad, mem1[bad], RMEM(out + bad));
+	}
+	return true;
+}
+
 // The routine at the hooked address the program counter is at. false: not run here (it does not fit into the time
 // slice, or the processor is in a state the routines here do not expect) - the program's code runs.
 bool tms320c3x_device::native_run(int kind)
 {
 	const C3xNativeRoutine &r = kNativeRoutines[kind];
-	if (m_icount < r.cycles || m_delayed || m_is_lopower || (IREG(TMR_ST) & RMFLAG)) return false;
 	const uint32_t entry = m_pc;
+	if (r.loop)
+	{
+		// (a pass of the repeat, the repeat being this one: the block from here, or this instruction repeated - which
+		// holds interrupts off, m_delayed - and not another)
+		const bool rpts = r.cycles == 1;
+		if (m_icount < r.cycles || (m_delayed && !rpts) || m_is_lopower || !(IREG(TMR_ST) & RMFLAG) || IREG(TMR_RS) != entry || IREG(TMR_RE) != entry + uint32_t(r.cycles) - 1)
+			return false;
+		native_runs[kind]++;
+		if (native_check) return native_loop_checked(kind, entry);
+		m_icount -= native_loop(kind, entry);
+		return true;
+	}
+	if (m_icount < r.cycles || m_delayed || m_is_lopower || (IREG(TMR_ST) & RMFLAG)) return false;
 	auto run = [&]() {
 		int used = r.cycles;
 		switch (kind)

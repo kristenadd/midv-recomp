@@ -304,6 +304,12 @@ public:
 	int64_t  m_sync_work = 0;              // instructions since the main loop last passed its governor
 	uint32_t m_sync_need = ~0u;            // vblanks the current game frame has to see before its picture is requested
 	uint64_t m_sync_ahead = 0, m_sync_ahead_max = 0;   // emulated time the program's run has used of the scanlines to come / at most
+	// The native schedule: how many vblanks' worth of instructions the main loop may run in one vblank before the vblank
+	// ends without its wait (it goes on in the next). 0: the machine's choice - 8, so that a heavy game frame stays in
+	// its vblank; Off Road Challenge 1: its game frames take less than one, and loading a track (the textures unpacked
+	// and decoded, about 26 to 100 vblanks of the board's CPU) is spread over as many vblanks as on the board, instead of
+	// being done in one long one - two or three host frames of 110 to 150 ms on the cabinet, and the sound broke off.
+	int      sync_budget_vblanks = 0;
 	int      m_sync_alive = 0;             // vblanks left for which the main loop counts as running (it passed the governor lately)
 	double steady_budget_ms = 0.0;         // optional host time limit per display frame for catch_up (0 = none: the emulation stays deterministic)
 	uint64_t instr_total = 0, instr_extra = 0;   // instructions given to the main CPU / of which by catch_up
@@ -489,6 +495,8 @@ private:
 	void     bus_write(offs_t addr, uint32_t data);
 	static uint32_t read_thunk(void *ctx, offs_t addr) { return static_cast<MidVUnit *>(ctx)->bus_read(addr); }
 	static void     write_thunk(void *ctx, offs_t addr, uint32_t d) { static_cast<MidVUnit *>(ctx)->bus_write(addr, d); }
+	static void     write_block_thunk(void *ctx, offs_t addr, const uint32_t *d, uint32_t n) { static_cast<MidVUnit *>(ctx)->bus_write_block(addr, d, n); }
+	void bus_write_block(offs_t addr, const uint32_t *data, uint32_t n);
 
 	uint32_t io_read(offs_t addr);
 	void     io_write(offs_t addr, uint32_t data);

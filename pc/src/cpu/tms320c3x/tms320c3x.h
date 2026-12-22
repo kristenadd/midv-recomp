@@ -56,6 +56,7 @@ public:
 
 	using read_fn  = uint32_t (*)(void *ctx, offs_t addr);
 	using write_fn = void (*)(void *ctx, offs_t addr, uint32_t data);
+	using write_block_fn = void (*)(void *ctx, offs_t addr, const uint32_t *data, uint32_t n);
 
 	struct bus_t
 	{
@@ -64,6 +65,9 @@ public:
 		write_fn slow_write = nullptr;   // used for pages without a fast write pointer
 		const uint32_t *rpage[PAGE_COUNT] = {};   // host pointer to first word of page, or null
 		uint32_t       *wpage[PAGE_COUNT] = {};
+		// (optional) words to consecutive addresses of one page without a fast write pointer, as slow_write would have
+		// them one after another - for the hand-written routines (c3x_native.ipp), which have nothing in between
+		write_block_fn slow_write_block = nullptr;
 	};
 
 	tms320c3x_device(bus_t *bus, uint32_t chiptype = CHIP_TYPE_TMS320C31, int clock_per_inst = 2);
@@ -88,17 +92,16 @@ public:
 	// per instruction stays one byte load however many hooks there are. (12 bits, not 8: with 14 hooks one instruction in 18
 	// passed an 8-bit filter and went through the comparison of all hooks, 3.5 % of the interpreter's time in the profile.)
 	// (80 to 119: Cruis'n USA's places that a game frame per vblank corrects, MidVUnit::nr_find_sites)
-	static constexpr int kHooks = 128;
+	static constexpr int kHooks = 144;
 	uint32_t hook_pc[kHooks] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
 	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
-	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
-	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
-	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
 	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
 	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
 	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
 	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
-	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
+	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
+	                            ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
 	// The processor's state at an instruction's boundary, to put it back later (the machine runs the game's drawing a
 	// second time for a picture in between and must leave no trace of it: MidVUnit::tween_run). Not the memory.
 	struct State { tmsreg r[36]; uint32_t pc = 0, bkmask = 0; uint16_t irq_state = 0; bool delayed = false, irq_pending = false, idling = false, lopower = false; int icount = 0; };
@@ -117,11 +120,11 @@ public:
 	// Hand-written routines (c3x_native.ipp): C++ in place of routines of the game's program, found in it by a hash of
 	// their words. They take the hooks from kNativeFirst on (native_kind: which routine a hook stands for, 0 the
 	// machine's on_hook); native_install() looks for them, after the machine has set its hooks.
-	static constexpr int kNativeFirst = 120;
+	static constexpr int kNativeFirst = 120;   // (to kHooks: 24)
 	uint8_t native_kind[kHooks] = {};
 	bool native_enabled = true;
 	bool native_check = false;                 // every call compared with the program's own code (see c3x_native.ipp)
-	uint64_t native_runs[8] = {}, native_mismatch = 0;
+	uint64_t native_runs[16] = {}, native_mismatch = 0;
 	int native_install();
 	uint64_t native_hash(uint32_t at, uint32_t words);
 	static constexpr uint32_t kHookMask = 4095;
@@ -911,6 +914,16 @@ protected:
 	void native_matrix_mul();
 	int native_or_spawn(uint32_t entry);
 	int native_or_sleep(uint32_t entry, uint32_t slot);
+	// (the hand-written loops' writes: consecutive words to a page without a fast write pointer are handed on together)
+	struct NativeWrites { uint32_t at = 0, n = 0; uint32_t w[256]; };
+	void native_flush(NativeWrites &r);
+	void native_put(NativeWrites &r, uint32_t addr, uint32_t v);
+	uint32_t native_get(NativeWrites &r, uint32_t addr);
+	int native_or_unpack(uint32_t entry);
+	int native_or_pack(uint32_t entry);
+	bool native_loop_checked(int kind, uint32_t entry);
+	int native_loop(int kind, uint32_t entry);
+	template <class Pass> int native_rpts(uint32_t entry, Pass pass);
 	static int recomp_exits(uint32_t pc, uint32_t count, const uint32_t *words, uint32_t out[2]);   // where a block goes on (fixed addresses)
 	enum { kPure, kMemory, kSpecial, kFlow };
 	static int jit_class(uint32_t op);

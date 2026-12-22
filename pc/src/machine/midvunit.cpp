@@ -130,6 +130,7 @@ MidVUnit::MidVUnit()
 	m_bus->ctx = this;
 	m_bus->slow_read = &MidVUnit::read_thunk;
 	m_bus->slow_write = &MidVUnit::write_thunk;
+	m_bus->slow_write_block = &MidVUnit::write_block_thunk;
 
 	m_ram0.assign(0x20000, 0);
 	// RAM1 is 128K words at 0x400000; the 128K words after it (0x420000) are not used by the game. They are mapped as extra RAM
@@ -1290,6 +1291,37 @@ uint32_t MidVUnit::bus_read(offs_t addr)
 	if (addr >= 0x809800 && addr < 0x80a000)
 		return m_iram[addr - 0x809800];
 	return io_read(addr);
+}
+
+// Words to consecutive addresses, as bus_write would have them one after another (the hand-written routines' writes,
+// see c3x_native.ipp). The texture memory's in one go: what bus_write does for each word, the rasteriser's sync and the
+// rows' bookkeeping once.
+void MidVUnit::bus_write_block(offs_t addr, const uint32_t *data, uint32_t n)
+{
+	if (m_tw_run || addr < 0xa00000 || addr + n > 0xc00000 || dbg_tex != ~0u)
+	{
+		for (uint32_t k = 0; k < n; k++) bus_write(addr + k, data[k]);
+		return;
+	}
+	raster_sync();
+	stat_tex_writes += n;
+	const size_t o0 = size_t(addr - 0xa00000) * 2, o1 = o0 + size_t(n - 1) * 2;
+	if (m_gpu)
+	{
+		if (!m_gseg.empty()) gpu_flush_quads();
+		m_tex_lo = std::min(m_tex_lo, int(o0 >> 8));
+		m_tex_hi = std::max(m_tex_hi, int(o1 >> 8));
+	}
+	const bool hold = m_world && world_hold_track_textures;
+	for (uint32_t k = 0; k < n; k++)
+	{
+		const size_t o = o0 + size_t(k) * 2;
+		if (hold && sel_hold(o, data[k])) continue;
+		m_textureram[o] = uint8_t(data[k]);
+		m_textureram[o + 1] = uint8_t(data[k] >> 8);
+	}
+	m_tex_gen += n;
+	texrepl.rows_written(int(o0 >> 8), int(o1 >> 8));
 }
 
 void MidVUnit::bus_write(offs_t addr, uint32_t data)
@@ -2994,7 +3026,9 @@ bool MidVUnit::run_frame()
 			}
 			const int64_t per_vblank = int64_t(cycles_per_frame) * m_oc_q4 / 4;
 			m_sync_ahead_max = uint64_t(cycles_per_frame);
-			bool held = run_to_hold(m_sync_alive > 0 ? per_vblank * 8 : per_vblank);
+			// (how far the main loop may run in one vblank: see sync_budget_vblanks)
+			const int budget = sync_budget_vblanks > 0 ? sync_budget_vblanks : m_offroad ? 1 : 8;
+			bool held = run_to_hold(m_sync_alive > 0 ? per_vblank * budget : per_vblank);
 			// the A-D converter's "done" interrupts, each of which starts the next conversion: emulated time stands still
 			// while the program runs, so they are delivered here, one after the other
 			for (int k = 0; k < 8 && held && m_adc_event != ~0ull; k++)

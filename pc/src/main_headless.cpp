@@ -275,6 +275,7 @@ int main(int argc, char **argv)
 	// STATIC=2: and strict, as the game programs run - nothing is interpreted, a missing block stops the processor
 	if (getenv("STATIC") && atoi(getenv("STATIC")) >= 2) { m.cpu_debug().jit_strict = true; if (m.dcs()) m.dcs()->cpu_debug().jit_strict = true; }
 	if (const char *nr = getenv("NATIVE")) m.native_routines = atoi(nr) != 0;   // NATIVE=0: the program's own routines instead of the hand-written ones (c3x_native.ipp)
+	if (const char *sb = getenv("SYNCBUDGET")) m.sync_budget_vblanks = atoi(sb);   // SYNCBUDGET=<vblanks>: how far the main loop may run in one vblank (native schedule; 0 the machine's choice)
 	if (getenv("NATIVECHECK")) m.cpu_debug().native_check = true;               // NATIVECHECK=1: every call of a hand-written routine compared with the program's code
 	if (getenv("NATIVEHASH")) m.cpu_debug().native_enabled = false;
 	if (const char *dp = getenv("DEPTHPOINTS")) m.rom_patches.depth_points = atoi(dp) != 0;   // DEPTHPOINTS=0: Off Road Challenge's projection loops as they are
@@ -1121,8 +1122,8 @@ int main(int argc, char **argv)
 	if (getenv("CPUTIME") || getenv("NATIVECHECK"))
 	{
 		const uint64_t *nr = m.cpu_debug().native_runs;
-		fprintf(stderr, "hand-written routines: %d in the program; calls %llu %llu %llu %llu %llu %llu %llu; differences from the program's code %llu%s%c", m.native_routines_found,
-		        (unsigned long long)nr[1], (unsigned long long)nr[2], (unsigned long long)nr[3], (unsigned long long)nr[4], (unsigned long long)nr[5], (unsigned long long)nr[6], (unsigned long long)nr[7],
+		fprintf(stderr, "hand-written routines: %d in the program; calls %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu; differences from the program's code %llu%s%c", m.native_routines_found,
+		        (unsigned long long)nr[1], (unsigned long long)nr[2], (unsigned long long)nr[3], (unsigned long long)nr[4], (unsigned long long)nr[5], (unsigned long long)nr[6], (unsigned long long)nr[7], (unsigned long long)nr[8], (unsigned long long)nr[9], (unsigned long long)nr[10], (unsigned long long)nr[11], (unsigned long long)nr[12], (unsigned long long)nr[13],
 		        (unsigned long long)m.cpu_debug().native_mismatch, m.cpu_debug().native_check ? " (every call checked)" : " (not checked: NATIVECHECK=1)", 10);
 	}
 	if (m.depth_stats)

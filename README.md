@@ -209,9 +209,10 @@ an ARM64 build and an x86-64 build give the same pictures and sound, bit for bit
 Cruis'n USA, Cruis'n World and Off Road Challenge as three APKs for 32-bit ARM (`armeabi-v7a`), aimed at the Arcade1Up
 Ridge Racer cabinet (four Cortex-A53s, 32-bit Android 10). All three hold full speed there in a race: Cruis'n USA and
 World at 8-11 ms of emulation a frame of 17.26 (Cruis'n USA's heaviest course 14-16 ms, where its first seconds can
-lose a frame or two), Off Road Challenge at 14-17 ms on its courses. Off Road Challenge stalls for a moment at each
-change of race (0.2-0.5 s, with the sound): its program decompresses and loads 1.7 MB of textures in a few frames,
-more than a frame's work for the cabinet. The recompiler runs on the Mac and the NDK compiles the games' programs for
+lose a frame or two), Off Road Challenge at 14-17 ms on its courses, and without a break at a change of race. (There
+its program unpacks and decodes 1.7 MB of textures - 26 to 100 vblanks of the board's CPU. The native schedule let that
+run in one vblank, two or three frames of 110-150 ms on the cabinet with the sound broken off; it now takes as many
+vblanks as on the board, and its loops are hand-written C++: `c3x_native.ipp`.) The recompiler runs on the Mac and the NDK compiles the games' programs for
 the cabinet; the machine spreads over the cores (main CPU, rasteriser and sound CPU each on a core of their own; the
 picture's palette on the GPU), with the same pictures and sound as everywhere. The picture goes to the display as
 RGB565 at the panel's size, only when the game has made a new one: the memory traffic of a 32-bit picture redrawn every
