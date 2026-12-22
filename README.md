@@ -208,8 +208,8 @@ an ARM64 build and an x86-64 build give the same pictures and sound, bit for bit
 
 Cruis'n USA, Cruis'n World and Off Road Challenge as three APKs for 32-bit ARM (`armeabi-v7a`), aimed at the Arcade1Up
 Ridge Racer cabinet (four Cortex-A53s, 32-bit Android 10). All three hold full speed there in a race: Cruis'n USA and
-World at 8-11 ms of emulation a frame of 17.26 (Cruis'n USA's heaviest course 14-16 ms, where its first seconds can
-lose a frame or two), Off Road Challenge at 14-17 ms on its courses, and without a break at a change of race. (There
+World at 8-11 ms of emulation a frame of 17.26 (Cruis'n USA's heaviest course 13-16 ms, where its first seconds can
+lose two or three frames and some 20 ms of sound), Off Road Challenge at 14-17 ms on its courses, and without a break at a change of race. (There
 its program unpacks and decodes 1.7 MB of textures - 26 to 100 vblanks of the board's CPU. The native schedule let that
 run in one vblank, two or three frames of 110-150 ms on the cabinet with the sound broken off; it now takes as many
 vblanks as on the board, and its loops are hand-written C++: `c3x_native.ipp`.) The recompiler runs on the Mac and the NDK compiles the games' programs for
@@ -233,7 +233,8 @@ Challenge START is also the nitro, as on its own cabinet.
 The profile (`profile.sh`) lays each game's recompiled program out with its hot code together: the A53's 32 KB
 instruction cache is what limits a program of tens of megabytes. Off Road Challenge needs it (24 -> 12 ms a frame); the
 Cruis'n games gain a quarter. It has to be made on the cabinet itself (a profile from another processor does not fit),
-and made again after a change to the recompiler or the cores. For the Cruis'n games it covers the races the Android
+and made again after a change to the recompiler or the cores (one that does not touch a game's own code can leave its
+profile good: `llvm-profdata overlap old new` then says 100%, and the build comes out the same). For the Cruis'n games it covers the races the Android
 program's autoplay drives as well (the headless tool's `APPPLAY=1`); for Off Road Challenge use `PROFILE_FRAMES=9000`.
 
 The Windows program lives in [`pc/`](pc). [`original-source/`](original-source) is Cruis'n USA's original 1994 source
