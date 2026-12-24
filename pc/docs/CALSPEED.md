@@ -493,6 +493,46 @@ edges from its first picture.
   countersteer, the snap as they bite again, stronger braking at the limit. The game has no spinning wheels (its revs
   follow the speed and the gear): the spin off the line with the foot down is the force feedback's own.
 
+## On the Arcade1Up cabinet (24 December 2026)
+
+A feasibility check, no port: can the cabinet (four Cortex-A53s at 1.83 GHz, 32-bit Android 10) run the game?
+**It runs it correctly, but a race at about a third of full speed.** Not worth a port as things stand.
+
+`calspeed_headless` built for 32-bit ARM, with the module of 2.1a built for it too, on one core: boot, coins, track and
+car selection and a race with 0 blocks missing. One scripted race on one track; the car spent much of it along a wall.
+Full speed is 16.6 ms a frame (60.39 Hz).
+
+| A race frame on the cabinet | Milliseconds (means over a second) |
+|---|---|
+| with the software rasteriser | 97-143 |
+| with it off (`set_software_raster(false)`), nothing drawn instead | 38-54 |
+| estimate: Voodoo device, bus and sound on other cores as well | about 31 on the main CPU's core |
+
+Where a frame of about 49 ms goes with the rasteriser off (simpleperf): the game's recompiled code 51 % (25 ms),
+`Mips3::run` and `find_block` 12 % (6 ms), the rest the Voodoo device, the bus and the sound. The first two, 31 ms, are
+one thread's work: about twice too much even with everything else moved away.
+
+The cause: about 58 million ARM instructions a frame at 1.73 cycles each. The R5000's 64-bit registers take two 32-bit
+ones here. The most-run blocks showed no large waiting loop to skip.
+
+Tried:
+- A profile recorded on the cabinet (`-fprofile-use`): 2 % faster, the same with `-Os` and `-O2`.
+- Half the emulated clock (on the Mac): 8 % fewer blocks, and 27.5 new pictures a second instead of 30.3.
+
+No obstacle: memory (105 MB used, about 450 MB still free) and the disk image (436 MB, on the SD card).
+
+What a port would need, none of it tried:
+- First, a recompiler that makes much leaner 32-bit code, for example keeping values known to be sign-extended in one
+  32-bit register, and more blocks going on to the next without the run loop. It has to about halve those 31 ms;
+  whether it can is open.
+- Then the Voodoo device and the sound on cores of their own, an OpenGL ES version of `voodoo_gpu`, an app, the controls.
+
+What the 32-bit build needed (in a test copy only, not in the source):
+- `_mul128` / `_umul128` in portable C++ for `mips3_ops.h`: 32-bit ARM has no `__int128`.
+- The module generator writes the layout of `Mips3` as the 64-bit host has it, and the loader compares it. The pointers
+  `vtlb`, `rfast`, `wfast`, `vr` and `vw` were aligned to 8 bytes so that both agree, and `sizeof(Mips3::Block)` in the
+  layout's hash was fixed at the host's 32. A real port should work out the target's layout instead.
+
 ## Open
 
 - A picture every frame ("Performance", last part): played by the user on 19 Dec 2026 ("ganz gut").

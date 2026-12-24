@@ -224,8 +224,11 @@ floating point is a few instructions (`c3x_fastfp.h`); two of the game's loops a
 polygons facing away are dropped before their texture and light are worked out. Of the seven tracks timed on the cabinet (the
 menu has twelve), five hold 57 frames a second throughout. The heaviest seconds of the other two still run a little slow
 (56.8 over their slowest ten seconds, of 57.1), 40-65 ms behind at most, which the 80 ms of sound kept queued cover. Each race
-begins with a gap in the sound of up to 72 ms. It takes 55-77 seconds to start, behind a progress bar. The cabinet's wheel, pedals and buttons have not
-been tried with it yet.
+begins with a gap in the sound of up to 72 ms. It takes 55-77 seconds to start, behind a progress bar. The cabinet's wheel, pedals and buttons work
+with it.
+
+California Speed is not in the Android build: it runs correctly on the cabinet as a test program, but at about a third of
+full speed in a race ([what was measured](pc/docs/CALSPEED.md#on-the-arcade1up-cabinet-24-december-2026)).
 
 ```
 pc/ports/android/profile.sh                                 # once, with the cabinet on adb: a race's profile per game
