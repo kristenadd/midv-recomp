@@ -220,9 +220,11 @@ refresh slowed the emulation's cores.
 
 **Cruis'n Exotica** is a fourth APK and a tighter fit: a frame of its Zeus 2 board is 17.5 ms. The GPU draws the pictures
 (OpenGL ES 3.2, `video/zeus2_gles.cpp`), the Zeus and the sound CPU run on threads of their own, and the main CPU's usual
-floating point is a few instructions (`c3x_fastfp.h`). Of the seven tracks timed on the cabinet (the menu has twelve), five
-hold 57 frames a second and two dip to 56.5 for a moment, with 54 and 124 ms of sound lost there; each race also begins with
-a gap of 18-72 ms. It takes 55-77 seconds to start, behind a progress bar. The cabinet's wheel, pedals and buttons have not
+floating point is a few instructions (`c3x_fastfp.h`); two of the game's loops are hand-written C++ (`c3x_native.ipp`), and
+polygons facing away are dropped before their texture and light are worked out. Of the seven tracks timed on the cabinet (the
+menu has twelve), five hold 57 frames a second throughout. The heaviest seconds of the other two still run a little slow
+(56.8 over their slowest ten seconds, of 57.1), 40-65 ms behind at most, which the 80 ms of sound kept queued cover. Each race
+begins with a gap in the sound of up to 72 ms. It takes 55-77 seconds to start, behind a progress bar. The cabinet's wheel, pedals and buttons have not
 been tried with it yet.
 
 ```

@@ -186,6 +186,9 @@ int main(int argc, char **argv)
 	if (const char *t = std::getenv("THREADS")) { m.threads = std::atoi(t) != 0; std::sscanf(t, "%d,%d", &m.zeus_core, &m.dcs_core); if (!std::strchr(t, ',')) m.zeus_core = -1; }
 	if (!m.load_roms(zip, version, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
 	// (the cruisn_headless switches: JIT=1 the main CPU translated, DCSJIT=0 the sound CPU interpreted)
+	if (std::getenv("NATIVECHECK")) m.cpu_debug().native_check = true;   // every run of the hand-written loop (c3x_native.ipp) compared with the program's code
+	if (const char *n = std::getenv("NATIVE"); n && n[0] == '0') m.cpu_debug().native_enabled = false;
+
 	if (const char *e = std::getenv("JIT")) m.cpu_debug().jit_enabled = std::atoi(e) != 0;
 	if (const char *e = std::getenv("HUD")) m.set_hud_spread(float(std::atof(e)));   // (HUD spread with WIDE: 1 = screen edges)
 	// (the display buffer: SCALE=<1..8> internal resolution, WIDE=<columns> that many more on each side)
@@ -449,6 +452,8 @@ int main(int argc, char **argv)
 	const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	if (std::getenv("EXPORT")) { zgpu.texrepl.frame_end(true); std::printf("export: %d pictures written\n", zgpu.texrepl.written()); }
 	std::printf("%d frames, %.2f s emulated in %.2f s (%.2fx)\n", frames, m.emu_seconds(), secs, m.emu_seconds() / secs);
+	if (const auto &c = m.cpu_debug(); c.native_runs[14] || c.native_runs[15])
+		std::printf("hand-written loop: %llu runs, %llu different from the program's code%s\n", (unsigned long long)c.native_runs[14], (unsigned long long)c.native_mismatch, c.native_check ? " (every one checked)" : " (not checked: NATIVECHECK=1)");
 	if (m.threads) std::printf("waits skipped: %llu, %.1f Mcycles and %.1f of the sort, of %.1f; the Zeus %s\n", (unsigned long long)m.waits_skipped, double(m.wait_cycles_skipped) / 1e6, double(m.sort_cycles_skipped) / 1e6, m.emu_seconds() * 30, m.zeus().split_in_step() ? "in step" : "OUT OF STEP");
 #ifdef __ANDROID__
 	if (std::getenv("GLES"))

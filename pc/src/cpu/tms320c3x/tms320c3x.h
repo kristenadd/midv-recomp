@@ -123,9 +123,15 @@ public:
 	static constexpr int kNativeFirst = 120;   // (to kHooks: 24)
 	uint8_t native_kind[kHooks] = {};
 	bool native_enabled = true;
+	uint32_t native_kinds = 0x3fff;            // the kinds looked for, a bit each (the V-Unit games')
 	bool native_check = false;                 // every call compared with the program's own code (see c3x_native.ipp)
 	uint64_t native_runs[16] = {}, native_mismatch = 0;
 	int native_install();
+	// (Exotica's copy to the Zeus's queue, at fifo_addr: on_fifo_words takes the words that only wait there and says how
+	// many, on_fifo_last is told when the processor's clock stands at the last of them)
+	uint32_t fifo_addr = ~0u;
+	std::function<uint32_t(const uint32_t *, uint32_t)> on_fifo_words;
+	std::function<void()> on_fifo_last;
 	uint64_t native_hash(uint32_t at, uint32_t words);
 	static constexpr uint32_t kHookMask = 4095;
 	// per address's low bits: 0 no hook there, the hook's index + 1, or kHookMany when two hooks share them (then the
@@ -924,6 +930,9 @@ protected:
 	void native_matrix_mul();
 	int native_or_spawn(uint32_t entry);
 	int native_or_sleep(uint32_t entry, uint32_t slot);
+	int native_ex_lights(uint32_t entry);
+	void native_ex_fifo(uint32_t entry);
+	void native_ex_lights_checked(uint32_t entry);
 	// (the hand-written loops' writes: consecutive words to a page without a fast write pointer are handed on together)
 	struct NativeWrites { uint32_t at = 0, n = 0; uint32_t w[256]; };
 	void native_flush(NativeWrites &r);

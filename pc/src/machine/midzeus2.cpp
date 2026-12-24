@@ -99,7 +99,7 @@ MidZeus2::MidZeus2()
 	m_bus->slow_read = &MidZeus2::bus_read_thunk;
 	m_bus->slow_write = &MidZeus2::bus_write_thunk;
 	m_cpu = std::make_unique<tms320c3x_device>(m_bus.get(), tms320c3x_device::CHIP_TYPE_TMS320C32, 2);
-	m_cpu->native_enabled = false;   // (the hand-written routines are the V-Unit games')
+	m_cpu->native_kinds = 3u << 14;   // (the hand-written routines: Exotica's own; the others are the V-Unit games')
 	m_cpu->recomp_enabled = false;   // (the recompiled programs are the V-Unit games' too: Exotica runs on the interpreter for now)
 
 	// MAME's machine, in its order: the sound manager's update timer (made with the machine), then the devices' starts
@@ -396,6 +396,10 @@ void MidZeus2::reset()
 		if (pc == m_fx_at || pc == m_fx_setup_at || std::find(m_fx_env_at.begin(), m_fx_env_at.end(), pc) != m_fx_env_at.end()) return fx_hook();
 		return pc == m_lp_overall_at || pc == m_lp_linked_at ? link_places_hook() : menu_blink_hook(); };
 	find_wide_cull();
+	m_cpu->fifo_addr = 0x880008;
+	m_cpu->on_fifo_words = [this](const uint32_t *w, uint32_t n) { return m_zeus->front_words(w, n); };
+	m_cpu->on_fifo_last = [this] { m_zeus->front_words_last(); };
+	m_cpu->native_install();
 	m_cpu->refresh_hooks();   // (the program is in memory: the translator's search ahead, the module's check)
 	m_cmos_protected = true;
 	std::memset(m_disk_asic_jr, 0, sizeof(m_disk_asic_jr));

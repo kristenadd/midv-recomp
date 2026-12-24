@@ -9,6 +9,7 @@ struct ExoticaScreen
 	std::atomic<uint64_t> polygons{0};   // (drawn so far, for the main thread)
 	std::atomic<uint32_t> shown{0}, slow_swaps{0};
 	std::atomic<uint32_t> gl_us{0}, swap_us{0};
+	std::atomic<uint32_t> last_us[3] = {};   // (timelog: the last picture's wait for the GPU, commands, swap)
 	std::atomic<float> powered{0.0f};    // (how far the power-up is, 0..1)
 
 	// the end of a picture, on the drawing's thread
@@ -20,6 +21,7 @@ struct ExoticaScreen
 		if (m_dpy == EGL_NO_DISPLAY && !start()) return;
 		if (g_window_changed.exchange(false)) window();
 		const double t0 = os::seconds();
+		const double fence0 = gl.fence_waited;
 		gl.frame_end(m.zeus_device(), m.frame_rgb(), MidZeus2::FRAME_STRIDE, m.screen_w(), m.screen_h());
 		polygons.store(gl.stats.polygons);
 		if (g_powering_up.load()) { if (m_surf != EGL_NO_SURFACE && gl.stats.pictures % 10 == 1) progress(); else glFlush(); return; }
@@ -36,6 +38,9 @@ struct ExoticaScreen
 		gl_us.fetch_add(uint32_t((t1 - t0) * 1e6));
 		swap_us.fetch_add(uint32_t((t2 - t1) * 1e6));
 		if (t2 - t1 > 0.012) slow_swaps.fetch_add(1);
+		last_us[0].store(uint32_t((gl.fence_waited - fence0) * 1e6));
+		last_us[1].store(uint32_t((t1 - t0) * 1e6));
+		last_us[2].store(uint32_t((t2 - t1) * 1e6));
 		shown.fetch_add(1);
 	}
 
@@ -217,7 +222,13 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 	uint64_t frames = 0, slow = 0;
 	double queue_s = 0.08;
 	if (const int qm = std::atoi(intent_option("queue").c_str()); qm >= 20 && qm <= 500) queue_s = qm / 1000.0;
-	double stat_t = os::seconds(), stat_emu = 0.0, stat_worst = 0.0;
+	double stat_t = os::seconds(), stat_emu = 0.0, stat_worst = 0.0, stat_zeus = m ? m->zeus().split_waited() : 0.0, stat_dcs = m ? m->dcs_waited() : 0.0;
+	// (testing) --es timelog <file>: every frame's times: frame, race, ms, ms of these waited for the
+	// Zeus and for the sound board, ms of sound queued before it, ms since the frame before it began, thousand CPU cycles,
+	// and of the picture before: microseconds waited for the GPU, of all its GPU commands (that wait included), of the swap
+	std::unique_ptr<FILE, int (*)(FILE *)> tl(intent_option("timelog").empty() ? nullptr : std::fopen(intent_option("timelog").c_str(), "w"), std::fclose);
+	double tl_last = 0.0;
+	uint64_t tl_frame = 0;
 	while (!g_quit.load())
 	{
 		read_events(g_paused.load());
@@ -229,9 +240,18 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 		controls.apply(in, 0);
 		exotica_inputs(m->inputs, in);
 		if (autoplay) pilot.step(*m);
-		const double t0 = os::seconds();
+		const double t0 = os::seconds(), z0 = m->zeus().split_waited(), d0 = m->dcs_waited();
+		const uint64_t c0 = m->wait_cycles_skipped + m->sort_cycles_skipped;
 		m->run_frame();
 		const double dt = os::seconds() - t0;
+		if (tl)
+		{
+			std::fprintf(tl.get(), "%llu %u %.2f %.2f %.2f %.0f %.2f %.0f %u %u %u\n", (unsigned long long)++tl_frame, unsigned(m->peek(0x78)), dt * 1e3, (m->zeus().split_waited() - z0) * 1e3,
+			             (m->dcs_waited() - d0) * 1e3, q * 1e3, (t0 - tl_last) * 1e3, (30e6 / m->refresh_hz() - double(m->wait_cycles_skipped + m->sort_cycles_skipped - c0)) / 1e3,
+			             unsigned(screen->last_us[0].load()), unsigned(screen->last_us[1].load()), unsigned(screen->last_us[2].load()));
+			if (tl_frame % 60 == 0) std::fflush(tl.get());
+			tl_last = t0;
+		}
 		stat_emu += dt; stat_worst = std::max(stat_worst, dt);
 		frames++;
 		if (dt > 1.0 / m->refresh_hz()) slow++;
@@ -240,11 +260,13 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 		if (const double now = os::seconds(); now - stat_t >= 10.0)
 		{
 			const uint32_t shown = screen->shown.exchange(0);
-			LOG("%.2f frames a second (race %u): emulation %.2f ms a frame on average, slowest %.2f ms, %llu over the frame's time; sound queued %.0f ms, %u ms without sound; "
+			LOG("%.2f frames a second (race %u): emulation %.2f ms a frame on average (Zeus wait %.2f, sound wait %.2f), slowest %.2f ms, %llu over the frame's time; sound queued %.0f ms, %u ms without sound; "
 			    "%u pictures shown, GPU commands %.2f ms, swap %.2f ms, %u slow swaps", double(frames) / (now - stat_t), unsigned(m->peek(0x78)),
-			    stat_emu * 1000.0 / double(std::max<uint64_t>(frames, 1)), stat_worst * 1000.0, (unsigned long long)slow, q * 1000.0,
+			    stat_emu * 1000.0 / double(std::max<uint64_t>(frames, 1)), (m->zeus().split_waited() - stat_zeus) * 1000.0 / double(std::max<uint64_t>(frames, 1)),
+			    (m->dcs_waited() - stat_dcs) * 1000.0 / double(std::max<uint64_t>(frames, 1)), stat_worst * 1000.0, (unsigned long long)slow, q * 1000.0,
 			    unsigned(uint64_t(g_sound.starved.exchange(0)) * 1000 / uint64_t(g_sound.out_rate)), shown,
 			    screen->gl_us.exchange(0) / 1000.0 / std::max(shown, 1u), screen->swap_us.exchange(0) / 1000.0 / std::max(shown, 1u), screen->slow_swaps.exchange(0));
+			stat_zeus = m->zeus().split_waited(); stat_dcs = m->dcs_waited();
 			frames = slow = 0; stat_emu = stat_worst = 0.0; stat_t = now;
 		}
 	}

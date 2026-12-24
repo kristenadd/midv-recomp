@@ -1,5 +1,6 @@
 // Cruis'n Exotica's Zeus 2 on OpenGL ES (zeus2_gles.h)
 #include "zeus2_gles.h"
+#include "../platform/os.h"
 
 #include <GLES3/gl32.h>
 #ifdef __ANDROID__
@@ -286,6 +287,8 @@ void Zeus2Gles::poly(zeus2_device &z, const zeus2_poly_extra_data &e, const zeus
 		}
 	}
 
+	const uint32_t first = uint32_t(m_verts.size());
+	Vert *out = m_verts.grow(size_t(n));
 	Vert q;
 	q.a = texbase | uint32_t(e.fmt) << 24 | ((e.solid_enable ? 1u : 0u) | (e.blend_enable ? 2u : 0u) | (e.depth_clear_enable ? 4u : 0u) | (e.depth_min_enable ? 8u : 0u)) << 28;
 	q.b = uint32_t(e.texwidth & 0xfff) | uint32_t(e.transcolor & 0x1ff) << 12 | uint32_t(m_pals.size() / 256 - 1) << 21;
@@ -293,13 +296,13 @@ void Zeus2Gles::poly(zeus2_device &z, const zeus2_poly_extra_data &e, const zeus
 	const uint32_t sc = e.solidcolor;
 	q.solid = ((sc & 0x7c00) << 9) | ((sc & 0x3e0) << 6) | ((sc & 0x1f) << 3);
 	q.zmin = uint32_t(std::max(e.zbuf_min, 0));
-	const uint32_t first = uint32_t(m_verts.size());
 	for (int i = 0; i < n; i++)
 	{
-		q.x = v[i].x + float(col0);
-		q.y = v[i].y + float(local);
-		q.z = v[i].p[0]; q.upz = v[i].p[1]; q.vpz = v[i].p[2]; q.ooz = v[i].p[3]; q.lpz = v[i].p[4];
-		m_verts.push_back(q);
+		Vert &o = out[i];
+		o.x = v[i].x + float(col0);
+		o.y = v[i].y + float(local);
+		o.z = v[i].p[0]; o.upz = v[i].p[1]; o.vpz = v[i].p[2]; o.ooz = v[i].p[3]; o.lpz = v[i].p[4];
+		o.a = q.a; o.b = q.b; o.c = q.c; o.solid = q.solid; o.zmin = q.zmin;
 	}
 	if (m_cmds.empty() || m_cmds.back().kind != Cmd::Draw || m_cmds.back().page != c.page || m_cmds.back().depth_test != c.depth_test ||
 	    m_cmds.back().depth_write != c.depth_write || m_cmds.back().shader_depth != c.shader_depth || m_cmds.back().x0 != c.x0 ||
@@ -308,7 +311,8 @@ void Zeus2Gles::poly(zeus2_device &z, const zeus2_poly_extra_data &e, const zeus
 		c.first = uint32_t(m_idx.size());
 		m_cmds.push_back(c);
 	}
-	for (int i = 2; i < n; i++) { m_idx.push_back(first); m_idx.push_back(first + uint32_t(i) - 1); m_idx.push_back(first + uint32_t(i)); }
+	uint32_t *ix = m_idx.grow(size_t(n - 2) * 3);
+	for (int i = 2; i < n; i++, ix += 3) { ix[0] = first; ix[1] = first + uint32_t(i) - 1; ix[2] = first + uint32_t(i); }
 	m_cmds.back().count = uint32_t(m_idx.size()) - m_cmds.back().first;
 	stats.polygons++;
 	// (more palettes than a texture has rows: what there is, now)
@@ -442,7 +446,9 @@ bool Zeus2Gles::wait_turn()
 	m_fence[m_fence_at] = now;
 	m_fence_at = (m_fence_at + 1) % m_behind;
 	if (!old) { glFlush(); return true; }
+	const double t0 = os::seconds();
 	const GLenum r = glClientWaitSync(old, GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull);
+	fence_waited += os::seconds() - t0;
 	glDeleteSync(old);
 	if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED) return true;
 	say("Zeus", "the GPU does not answer: no more pictures");

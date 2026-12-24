@@ -180,6 +180,32 @@ void zeus2_device::front_write(offs_t offset, uint32_t data)
 	if (offset == 0x08) arm_int();
 }
 
+// (front_write for the words of a copy: up to one that sets a register here too, and none while the interrupt's timer
+// has to be set)
+uint32_t zeus2_device::front_words(const uint32_t *w, uint32_t n)
+{
+	if (!m_ring || !m_int_armed || !m_int_exec || m_int_exec != m_sched->executing_device()) return 0;
+	uint32_t k = 0, cmd = m_front_cmd, left = m_front_left;
+	while (k < n)
+	{
+		if (left == 0) { cmd = w[k++]; left = fifo_words_after(cmd); continue; }
+		const uint32_t c = cmd >> 24;
+		if ((c == 0x00 || c == 0x05) && ((cmd >> 16) & 0x7f) != 0x08)
+		{
+			if (left == 1) break;
+			left--; k++;
+			continue;
+		}
+		const uint32_t t = std::min(left, n - k);
+		left -= t; k += t;
+	}
+	m_front_cmd = cmd; m_front_left = left;
+	m_ring->push_many(k, [w](uint32_t i) { return RingItem{0x08, w[i]}; });
+	return k;
+}
+
+void zeus2_device::front_words_last() { m_int_cycles = m_int_exec->total_cycles(); }
+
 // The interrupt 20 us after the last FIFO word. Every word puts it off; the timer itself stays where it was set and is
 // set again when it fires too early: setting it for each of a picture's 4,800 words ended a time slice each.
 void zeus2_device::arm_int()
@@ -1596,6 +1622,21 @@ void zeus2_device::zeus2_draw_model(uint32_t baseaddr, uint16_t count, int logit
 			int countneeded = 2;
 			uint8_t cmd;
 
+			// (a whole quad that lies in one piece in the wave RAM: drawn from there, not copied two words at a time)
+			if (databufcount == 0 && !logit && m_system != THEGRID && zeus_quad_size >= 10 && !(zeus_quad_size & 1) &&
+			    curoffs + zeus_quad_size / 2 <= int(count) + 1)
+			{
+				const uint32_t *q = WAVERAM_WRAP<uint32_t>(base, curoffs * 2);
+				const uint8_t c = uint8_t(*q >> 24);
+				if ((c == 0x38 || c == 0x2d) && WAVERAM_WRAP<uint32_t>(base, curoffs * 2 + zeus_quad_size - 1) == q + zeus_quad_size - 1)
+				{
+					m_zeusbase[0x19] += zeus_quad_size;
+					poly->zeus2_draw_quad(q, texdata, 0);
+					curoffs += zeus_quad_size / 2 - 1;
+					continue;
+				}
+			}
+
 			/* accumulate 2 words of data */
 			databuffer[databufcount++] = WAVERAM_READ32(base, curoffs * 2 + 0);
 			databuffer[databufcount++] = WAVERAM_READ32(base, curoffs * 2 + 1);
@@ -1751,6 +1792,16 @@ void zeus2_renderer::zeus2_draw_direct_quad(const uint32_t *data, int logit)
 	zeus2_render_poly(vert, 4, texdata, logit);
 }
 
+// 2 to the power n, as pow(2.0f, n) gives it
+static inline float power_of_2(int n)
+{
+	if (n < -126 || n > 127) return float(pow(2.0f, n));
+	const uint32_t bits = uint32_t(n + 127) << 23;
+	float f;
+	std::memcpy(&f, &bits, 4);
+	return f;
+}
+
 void zeus2_renderer::zeus2_draw_quad(const uint32_t *databuffer, uint32_t texdata, int logit)
 {
 	vertex_t vert[4];
@@ -1858,13 +1909,41 @@ void zeus2_renderer::zeus2_draw_quad(const uint32_t *databuffer, uint32_t texdat
 	}
 
 	int intScale = m_state->m_zeusbase[0x66] - 0x8e;
-	float fScale = pow(2.0f, intScale);
+	float fScale = power_of_2(intScale);
 	int intUVScale = m_state->m_zeusbase[0x68] - 0x9d;
-	float uvScale = pow(2.0f, intUVScale);
+	float uvScale = power_of_2(intUVScale);
 	for (int i = 0; i < 4; i++)
-	{
 		zeus2_transform_vertex(vert[i], fScale, texdata, logit && i == 0);
 
+	// Not drawn, as zeus2_render_poly finds it, but before the rest is worked out: all of it before the near plane, or,
+	// none of it, facing away (the same sums in the same order as there: the same answer).
+	if (!logit)
+	{
+		const float clipVal = reinterpret_cast<float&>(m_state->m_zeusbase[0x78]);
+		int before = 0;
+		for (int i = 0; i < 4; i++) before += vert[i].p[0] < clipVal;
+		if (before == 4) return;
+		if (before == 0)
+		{
+			const float xOrigin = reinterpret_cast<float&>(m_state->m_zeusbase[0x6a]), yOrigin = reinterpret_cast<float&>(m_state->m_zeusbase[0x6b]);
+			const float zRound = (m_state->m_system == m_state->CRUSNEXO) ? 2.0f : 0.5f;
+			const float oozBase = 1 << m_state->m_zeusbase[0x6c];
+			float x[3], y[3];
+			for (int i = 0; i < 3; i++)
+			{
+				const float ooz = oozBase / ((vert[i].p[0] < 0 ? 0.0f : vert[i].p[0]) + zRound);
+				x[i] = vert[i].x * ooz;
+				y[i] = vert[i].y * ooz;
+				x[i] += xOrigin;
+				y[i] += yOrigin;
+			}
+			const float hsr = ((y[0] - y[1]) * (x[1] - x[2]) - (x[0] - x[1]) * (y[1] - y[2]));
+			if (hsr >= 0) return;
+		}
+	}
+
+	for (int i = 0; i < 4; i++)
+	{
 		//vert[i].p[1] += ((texdata >> 8) & 0x1) ? 1.0f : 0.0f;
 		vert[i].p[1] *= uvScale;
 		vert[i].p[2] *= uvScale;
@@ -1940,9 +2019,16 @@ void zeus2_renderer::zeus2_render_poly(vertex_t *vert, int numverts, uint32_t te
 	// crusnexo road segment), matching the Zeus 1 renderer.
 	float clipVal = reinterpret_cast<float&>(m_state->m_zeusbase[0x78]);
 	vertex_t clipvert[8];
-	numverts = zclip_if_less<5>(numverts, vert, clipvert, clipVal);
-	if (numverts < 3)
-		return;
+	bool clipped = false;
+	for (int i = 0; i < numverts; i++) clipped |= vert[i].p[0] < clipVal;
+	if (clipped)
+	{
+		numverts = zclip_if_less<5>(numverts, vert, clipvert, clipVal);
+		if (numverts < 3)
+			return;
+	}
+	else
+		for (int i = 0; i < numverts; i++) clipvert[i] = vert[i];
 
 	float xOrigin = reinterpret_cast<float&>(m_state->m_zeusbase[0x6a]);
 	float yOrigin = reinterpret_cast<float&>(m_state->m_zeusbase[0x6b]);
@@ -2060,8 +2146,9 @@ void zeus2_renderer::zeus2_render_poly(vertex_t *vert, int numverts, uint32_t te
 		bool flat = true;
 		float lo = 1e9f, hi = -1e9f, top = 1e9f, bottom = -1e9f;
 		for (int i = 0; i < numverts; i++)
-		{
 			flat = flat && clipvert[i].p[0] == 0.0f;
+		if (extra.hud_candidate(flat)) for (int i = 0; i < numverts; i++)
+		{
 			lo = std::min(lo, clipvert[i].x); hi = std::max(hi, clipvert[i].x); top = std::min(top, clipvert[i].y); bottom = std::max(bottom, clipvert[i].y);
 		}
 		const auto &c = m_state->zeus_cliprect;
@@ -2104,10 +2191,9 @@ void zeus2_renderer::draw_wide(const vertex_t *clipvert, int numverts, zeus2_pol
 	extra.hd = false;
 	if (m_state->m_gpu)
 	{
-		zeus2_gpu_vertex gv[8];
-		for (int i = 0; i < numverts; i++)
-			gv[i] = {clipvert[i].x, clipvert[i].y, {clipvert[i].p[0], clipvert[i].p[1], clipvert[i].p[2], clipvert[i].p[3], clipvert[i].p[4]}};
-		m_state->m_gpu->poly(*m_state, extra, gv, numverts);
+		// (the same seven numbers in the same places)
+		static_assert(sizeof(zeus2_gpu_vertex) == sizeof(vertex_t) && offsetof(zeus2_gpu_vertex, p) == offsetof(vertex_t, p));
+		m_state->m_gpu->poly(*m_state, extra, reinterpret_cast<const zeus2_gpu_vertex *>(clipvert), numverts);
 	}
 	if (!m_state->hd_on())
 		return;

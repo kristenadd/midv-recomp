@@ -35,6 +35,8 @@
 #define C3X_NATIVE_HASH_OR_PACK 0x960C80B72BD2228Eull
 #define C3X_NATIVE_HASH_OR_EXPAND 0xE5DA68E22634CAE4ull
 #define C3X_NATIVE_HASH_OR_STRING 0xEFBB5369974899ADull
+#define C3X_NATIVE_HASH_EX_LIGHTS 0xCBB06F3A31CE5EC0ull
+#define C3X_NATIVE_HASH_EX_ROOT 0x76094DA723ADF625ull
 
 namespace {
 struct C3xNativeRoutine { const char *name; uint32_t words; uint64_t hash; int cycles; uint32_t hook = 0; bool loop = false; int out = 0, out_words = 0; };
@@ -62,6 +64,11 @@ const C3xNativeRoutine kNativeRoutines[] = {
 	{"textures: expand, fill (loop)", 25, C3X_NATIVE_HASH_OR_EXPAND, 1, 21, true, TMR_AR0, 1},
 	{"textures: decode, string (loop)", 16, C3X_NATIVE_HASH_OR_STRING, 1, 6, true, TMR_AR7, 1},
 	{"textures: decode, string 2 (loop)", 16, C3X_NATIVE_HASH_OR_STRING, 1, 13, true, TMR_AR7, 1},
+	// Cruis'n Exotica (2.4): the lamps near an object - its distance from each object of a list (native_ex_lights; the
+	// cycles: the most a pass can take)
+	{"lamps near an object", 46, C3X_NATIVE_HASH_EX_LIGHTS, 110},
+	// (the interrupt's copy of the picture's words to the Zeus: native_ex_fifo)
+	{"words to the Zeus (loop)", 4, 0xB31B983C496B0B0Bull, 2, 2, true},
 };
 constexpr int kNativeKinds = int(sizeof(kNativeRoutines) / sizeof(kNativeRoutines[0]));
 }
@@ -91,10 +98,12 @@ int tms320c3x_device::native_install()
 	if (!native_enabled) return 0;
 	for (int kind = 1; kind < kNativeKinds && kNativeFirst + found < kHooks; kind++)
 	{
+		if (!((native_kinds >> kind) & 1)) continue;
 		const C3xNativeRoutine &r = kNativeRoutines[kind];
 		for (uint32_t a = 0x40; a + r.words < kJitSpan; a++)
 		{
 			if (native_hash(a, r.words) != r.hash) continue;
+			if (kind == 14 && native_hash(RMEM(a + 0x20) & 0xffffff, 46) != C3X_NATIVE_HASH_EX_ROOT) continue;   // (the square root it calls)
 			bool hooked = false;
 			for (uint32_t h : hook_pc) hooked |= h == a + r.hook;
 			if (hooked) break;   // (the machine has a hook of its own there: its hook stays)
@@ -515,12 +524,233 @@ bool tms320c3x_device::native_loop_checked(int kind, uint32_t entry)
 	return true;
 }
 
+// Cruis'n Exotica: how much the lamps of a list light an object. For every object of the list whose word 0Eh names it a
+// lamp (type E00h: fixed values; Exxh: its reach in the low five bits, its strength in the next three) the distance to
+// the object at AR4, less that one's own radius, times the lamp's reach: below 1 the rest times the strength is added to
+// R7. On track 60 over 600 passes a picture, a square root of five Newton steps in each: a fifth of its heaviest pictures' work.
+//
+// The root is taken only where it counts: where the lamp is near, and for the last pass, whose values stay in the
+// registers and on the stack. For the others it is enough that the square of the product is clearly above 1.
+// Whole passes, as many as there are and the time slice has room for; the cycles taken.
+#include "c3x_fastfp.h"
+
+int tms320c3x_device::native_ex_lights(uint32_t entry)
+{
+	struct F { int32_t m; int x; };
+	auto put = [&](int r, const F &f) { m_r[r].set_mantissa(f.m); m_r[r].set_exponent(int8_t(f.x)); };
+	auto get = [&](int r) { return F{m_r[r].mantissa(), m_r[r].exponent()}; };
+	// (the unusual cases by the handlers, which also latch LV and LUF; the other flags are the last instruction's)
+	auto mul = [&](F a, F b) {
+		F d;
+		if (__builtin_expect(c3x_fastfp::mul(a.m, a.x, b.m, b.x, d.m, d.x), 1)) return d;
+		put(TMR_TEMP1, a); put(TMR_TEMP2, b); mpyf(m_r[TMR_TEMP3], m_r[TMR_TEMP1], m_r[TMR_TEMP2]); return get(TMR_TEMP3);
+	};
+	auto add = [&](F a, F b) {
+		F d;
+		if (__builtin_expect(c3x_fastfp::add<false>(a.m, a.x, b.m, b.x, d.m, d.x), 1)) return d;
+		put(TMR_TEMP1, a); put(TMR_TEMP2, b); addf(m_r[TMR_TEMP3], m_r[TMR_TEMP1], m_r[TMR_TEMP2]); return get(TMR_TEMP3);
+	};
+	auto sub = [&](F a, F b) {
+		F d;
+		if (__builtin_expect(c3x_fastfp::add<true>(a.m, a.x, b.m, b.x, d.m, d.x), 1)) return d;
+		put(TMR_TEMP1, a); put(TMR_TEMP2, b); subf(m_r[TMR_TEMP3], m_r[TMR_TEMP1], m_r[TMR_TEMP2]); return get(TMR_TEMP3);
+	};
+	auto mem = [&](uint32_t a) { const uint32_t w = RMEM(a); return F{int32_t(w << 8), int32_t(w) >> 24}; };
+	auto imm = [&](uint32_t op) { const uint16_t v = uint16_t(op); return v == 0x8000 ? F{0, -128} : F{int32_t(uint32_t(v) << 20), int16_t(v) >> 12}; };
+	auto real = [&](uint32_t i) { m_r[TMR_TEMP1].set_mantissa(int32_t(i)); int2float(m_r[TMR_TEMP1]); return get(TMR_TEMP1); };
+	auto value = [](const F &f) { return std::ldexp(float(uint32_t(f.m) ^ 0x80000000u) / 2147483648.0f - (f.m < 0 ? 2.0f : 0.0f), f.x); };
+	auto word = [](const F &f) { return (uint32_t(f.x) << 24) | (uint32_t(f.m) >> 8); };
+	const F one{0, 0}, one_half{0x40000000, 0}, quarter{0, -2};
+	// the program's 0094CE: v times its reciprocal square root. guess: the word the root starts from
+	auto guess = [&](const F &v) { return uint32_t(-(int32_t(word(mul(v, F{0, 1}))) >> 25)); };
+	auto root = [&](const F &v) {
+		const F q = mul(mul(v, F{0, 1}), quarter);
+		F r{0, int8_t(guess(v))};
+		for (int i = 0; i < 5; i++)
+		{
+			r = mul(r, sub(one_half, mul(mul(r, r), q)));
+			if (r.m < 0x7fffff80) r.m = int32_t((uint32_t(r.m) + 0x80) & 0xffffff00);
+			else { put(TMR_TEMP1, r); RND(TMR_TEMP1); r = get(TMR_TEMP1); }
+		}
+		return mul(v, r);
+	};
+
+	const uint32_t at = IREG(TMR_AR4);
+	const F ox = mem(at + 1), oy = mem(at + 2), oz = mem(at + 3);
+	const F radius = real(RMEM(at + 0x15)), radius2 = mul(radius, radius);
+	const F scale = mem(((IREG(TMR_DP) & 0xff) << 16) | (RMEM(entry + 0x22) & 0xffff));
+	const F fixed6 = imm(RMEM(entry + 0xF)), fixed5 = imm(RMEM(entry + 0x10)), step6 = imm(RMEM(entry + 0xD));
+	const float scale_value = value(scale);
+
+	uint32_t p = IREG(TMR_AR0), r6 = IREG(TMR_R6), c = IREG(TMR_ST) & CFLAG;
+	F f5 = get(TMR_R5), f6 = get(TMR_R6), f7 = get(TMR_R7), v{}, v5{}, full{};
+	uint32_t r5 = uint32_t(f5.m);
+	bool any = false, any_full = false, have = false;   // (a pass that called the root; one whose root was taken in full; the last one's result is known)
+	F last0{}, last2{};
+	int used = 0;
+	do
+	{
+		used += 5;
+		bool lamp = true;
+		if (r6 == 0xE00) { f6 = fixed6; f5 = fixed5; c = 0; used += 2; }
+		else if ((r6 & 0xF00) != 0xE00) { r5 = r6 & 0xF00; f5.m = int32_t(r5); c = r5 < 0xE00; used += 4; lamp = false; }
+		else
+		{
+			f5 = real(0x20 - (r6 & 0x1F));
+			c = (r6 >> 4) & 1;
+			f6 = mul(real((r6 >> 5) & 7), step6);
+			used += 13;
+		}
+		if (lamp)
+		{
+			F d = sub(mem(p + 1), ox);
+			v = mul(d, d);
+			d = sub(mem(p + 2), oy);
+			v = add(v, mul(d, d));
+			d = sub(mem(p + 3), oz);
+			v = sub(add(v, mul(d, d)), radius2);
+			if (v.m < 0) v = F{0, -128};
+			v5 = f5;
+			any = true;
+			have = false;
+			used += 15 + 4 + 1 + 4 + 5;   // (up to the call, the call, LDF, RETSLE taken or the root's 44 more; four more and BGT)
+			bool near = true;
+			if (v.x != -128)
+			{
+				used += 44;
+				any_full = true;
+				full = v;
+				c = (guess(v) >> 8) & 1;
+				if (v.x > -30 && v.x < 60)
+				{
+					const float reach = scale_value * value(f5);
+					near = !(value(v) * reach * reach > 1.01f && reach > 0.0f);
+				}
+			}
+			if (near)
+			{
+				last0 = v.x == -128 ? v : root(v);
+				last2 = mul(mul(last0, scale), f5);
+				have = true;
+				const F over = sub(last2, one);
+				near = over.m < 0 || over.x == -128;
+				if (near) { last2 = mul(sub(one, last2), f6); f7 = add(f7, last2); }
+			}
+			used += 3;   // (the three instructions, or the branch over them)
+		}
+		const uint32_t next = RMEM(p + 0x1B);
+		p = next;
+		r6 = RMEM(p + 0xE) & 0xFFF;
+		f6.m = int32_t(r6);
+		used += 5;
+	} while (p != 0 && m_icount - used >= 110);
+
+	if (any)
+	{
+		if (!have) { last0 = root(v); last2 = mul(mul(last0, scale), v5); }
+		put(TMR_R0, last0);
+		put(TMR_R2, last2);
+		put(TMR_R3, radius2);
+		const uint32_t sp = IREG(TMR_SP);
+		WMEM(sp + 1, entry + 0x21);
+		if (any_full)
+		{
+			WMEM(sp + 2, IREG(TMR_R1));
+			WMEM(sp + 3, FP2LONG(TMR_R1));
+			WMEM(sp + 4, uint32_t(full.m));
+			WMEM(sp + 5, word(full));
+			WMEM(sp + 6, guess(full) << 24);
+		}
+	}
+	put(TMR_R5, f5);
+	put(TMR_R6, f6);
+	put(TMR_R7, f7);
+	IREG(TMR_R0) = p;
+	IREG(TMR_AR0) = p;
+	CLR_NZCVUF();
+	OR_NZ(r6);
+	IREG(TMR_ST) |= c;
+	m_pc = p ? entry : entry + 0x2E;
+	return used;
+}
+
+// Cruis'n Exotica: the repeat block that copies the picture's words from their ring in memory to the Zeus, 6,000 a
+// picture on track 60. (LDI *AR0++(1)%,R0 / STI R0,*+AR6(8); 2 cycles a pass.) The machine takes as many words at once as do
+// nothing but wait in its queue (on_fifo_words); any other - a register's value, the first after an interrupt - is
+// written as the program writes it, at its own cycle. Where the slice or the repeat ends: see native_or_unpack.
+void tms320c3x_device::native_ex_fifo(uint32_t entry)
+{
+	for (;;)
+	{
+		const uint32_t ar = IREG(TMR_AR0), at = ar & 0xffffff, in = ar & m_bkmask, bk = IREG(TMR_BK);
+		const uint32_t *page = m_bus->rpage[at >> PAGE_SHIFT];
+		uint32_t n = std::min(uint32_t(m_icount) / 2, int32_t(IREG(TMR_RC)) < 0 ? 1u : IREG(TMR_RC) + 1);
+		n = std::min(n, PAGE_WORDS - (at & (PAGE_WORDS - 1)));
+		n = in < bk ? std::min(n, bk - in) : 1;
+		uint32_t v = 0, done = page && n > 1 ? on_fifo_words(page + (at & (PAGE_WORDS - 1)), n) : 0;
+		const bool one = done == 0;
+		if (one) { v = RMEM(at); done = 1; }
+		else v = page[(at & (PAGE_WORDS - 1)) + done - 1];
+		uint32_t next = in + done;
+		if (next >= bk) next -= bk;
+		IREG(TMR_AR0) = (ar & ~m_bkmask) | (next & m_bkmask);
+		IREG(TMR_R0) = v;
+		CLR_NZVUF();
+		OR_NZ(v);
+		IREG(TMR_RC) -= done - 1;
+		m_icount -= int(done) * 2;
+		m_pc = entry + 2;
+		if (one) { WMEM(fifo_addr, v); if (m_pc != entry + 2) return; }
+		else on_fifo_last();
+		if (m_icount <= 0) return;
+		if (int32_t(--IREG(TMR_RC)) < 0) { IREG(TMR_ST) &= ~RMFLAG; return; }
+		m_pc = entry;
+		if (m_icount < 2) return;
+	}
+}
+
+// The lamps' check (native_check): the routine first, then the program's code from the same state for as many cycles.
+void tms320c3x_device::native_ex_lights_checked(uint32_t entry)
+{
+	tmsreg regs0[36], regs1[36];
+	uint32_t stack0[8], stack1[8];
+	const uint32_t sp = IREG(TMR_SP);
+	std::copy(std::begin(m_r), std::end(m_r), regs0);
+	for (uint32_t k = 0; k < 8; k++) stack0[k] = RMEM(sp + k);
+	const int icount0 = m_icount, icount1 = icount0 - native_ex_lights(entry);
+	std::copy(std::begin(m_r), std::end(m_r), regs1);
+	for (uint32_t k = 0; k < 8; k++) { stack1[k] = RMEM(sp + k); WMEM(sp + k, stack0[k]); }
+	const uint32_t pc1 = m_pc;
+	std::copy(regs0, regs0 + 36, std::begin(m_r));
+	m_icount = icount0;
+	m_pc = entry;
+	const uint64_t delay_slots0 = jit_interp[5];
+	while (m_icount > icount1) execute_one();
+	jit_interp[5] = delay_slots0;
+	bool same = m_pc == pc1 && m_icount == icount1;
+	for (int k = 0; k < TMR_R8 && same; k++) same = m_r[k].i32[0] == regs1[k].i32[0] && (k >= 8 || m_r[k].exponent() == regs1[k].exponent());
+	for (uint32_t k = 0; k < 8 && same; k++) same = RMEM(sp + k) == stack1[k];
+	if (same || native_mismatch++ >= 8) return;
+	std::fprintf(stderr, "NATIVE lamps at %06X differs from the program's code: pc %06X / %06X, cycles %d / %d\n", entry, pc1, m_pc, icount0 - icount1, icount0 - m_icount);
+	for (int k = 0; k < TMR_R8; k++)
+		if (m_r[k].i32[0] != regs1[k].i32[0] || (k < 8 && m_r[k].exponent() != regs1[k].exponent()))
+			std::fprintf(stderr, "  register %d: %08X.%02X here, %08X.%02X the program's\n", k, regs1[k].i32[0], regs1[k].i32[1] & 0xff, m_r[k].i32[0], m_r[k].i32[1] & 0xff);
+	for (uint32_t k = 0; k < 8; k++) if (RMEM(sp + k) != stack1[k]) std::fprintf(stderr, "  stack +%u: %08X here, %08X the program's\n", k, stack1[k], RMEM(sp + k));
+}
+
 // The routine at the hooked address the program counter is at. false: not run here (it does not fit into the time
 // slice, or the processor is in a state the routines here do not expect) - the program's code runs.
 bool tms320c3x_device::native_run(int kind)
 {
 	const C3xNativeRoutine &r = kNativeRoutines[kind];
 	const uint32_t entry = m_pc;
+	if (kind == 14)
+	{
+		if (m_icount < r.cycles || m_delayed || m_is_lopower || (IREG(TMR_ST) & RMFLAG)) return false;
+		native_runs[kind]++;
+		if (native_check) native_ex_lights_checked(entry); else m_icount -= native_ex_lights(entry);
+		return true;
+	}
 	if (r.loop)
 	{
 		// (a pass of the repeat, the repeat being this one: the block from here, or this instruction repeated - which
@@ -528,6 +758,14 @@ bool tms320c3x_device::native_run(int kind)
 		const bool rpts = r.cycles == 1;
 		if (m_icount < r.cycles || (m_delayed && !rpts) || m_is_lopower || !(IREG(TMR_ST) & RMFLAG) || IREG(TMR_RS) != entry || IREG(TMR_RE) != entry + uint32_t(r.cycles) - 1)
 			return false;
+		if (kind == 15)
+		{
+			// (its writes go to the Zeus: not to be done twice, so no check here - whole runs are compared instead)
+			if (!on_fifo_words || ((IREG(TMR_AR6) + 8) & 0xffffff) != fifo_addr) return false;
+			native_runs[kind]++;
+			native_ex_fifo(entry);
+			return true;
+		}
 		native_runs[kind]++;
 		if (native_check) return native_loop_checked(kind, entry);
 		m_icount -= native_loop(kind, entry);

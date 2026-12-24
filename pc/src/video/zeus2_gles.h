@@ -21,6 +21,7 @@ public:
 	void frame_end(zeus2_device &z, const uint32_t *rgb, int stride, int vis_w, int vis_h);
 	void present(int x, int y, int w, int h);         // the page the monitor shows, over that part of the bound framebuffer
 	bool read(std::vector<uint32_t> &rgb, int &w, int &h);   // (tests) that page, 0x00RRGGBB
+	double fence_waited = 0.0;                          // seconds spent waiting for the GPU to have drawn a picture before
 	void set_scale(int s) { m_scale = s; }             // (before the first picture) the pages' resolution
 	bool ok() const { return m_ok; }
 	// How many pictures the GPU may be behind. Never without a limit: with nothing to hold the emulation (the power-up runs
@@ -62,8 +63,19 @@ private:
 	void upload_wave();
 	static int page_of(uint32_t row, uint32_t &local) { row %= uint32_t(kH * kPages); local = row % kH; return int(row / kH); }
 
-	std::vector<Vert> m_verts;
-	std::vector<uint32_t> m_idx;
+	// A list that is written in place and keeps its memory (std::vector: a call and a copy for every vertex)
+	template <class T> struct List
+	{
+		std::vector<T> mem;
+		size_t n = 0;
+		T *grow(size_t k) { if (n + k > mem.size()) mem.resize(std::max<size_t>(4096, (n + k) * 2)); T *p = mem.data() + n; n += k; return p; }
+		size_t size() const { return n; }
+		bool empty() const { return n == 0; }
+		const T *data() const { return mem.data(); }
+		void clear() { n = 0; }
+	};
+	List<Vert> m_verts;
+	List<uint32_t> m_idx;
 	std::vector<Cmd> m_cmds;
 	std::vector<uint32_t> m_pals;                      // rows of 256
 	uint32_t m_pal_version = 0;

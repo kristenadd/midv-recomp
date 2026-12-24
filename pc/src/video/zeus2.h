@@ -160,6 +160,8 @@ public:
 	bool screen_update(uint32_t *dst, int stride, int y0, int y1, int x0, int x1);
 	uint32_t zeus2_r(offs_t offset);
 	void zeus2_w(offs_t offset, uint32_t data);
+	uint32_t front_words(const uint32_t *w, uint32_t n);   // FIFO words in one go, as many as only go into the ring; how many
+	void front_words_last();                               // ... with the processor's clock at the last one
 		void vsync_stop(int32_t param = 0);
 	void vsync_start(int32_t param = 0);
 	std::function<void(int)> m_vsync;

@@ -38,6 +38,14 @@ public:
 		m_ring[m_put++ & m_mask] = it;
 		if ((m_put & 31) == 0) flush();
 	}
+	// n items at once: make(0) to make(n - 1)
+	template <class Make> void push_many(uint32_t n, Make make)
+	{
+		if (m_put + n - m_tail_seen > m_mask) { for (uint32_t i = 0; i < n; i++) push(make(i)); return; }
+		for (uint32_t i = 0; i < n; i++) m_ring[(m_put + i) & m_mask] = make(i);
+		m_put += n;
+		if (n) flush();
+	}
 	void flush()
 	{
 		if (m_head.load(std::memory_order_relaxed) == m_put) return;
