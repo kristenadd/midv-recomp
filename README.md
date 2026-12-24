@@ -218,9 +218,16 @@ picture's palette on the GPU), with the same pictures and sound as everywhere. T
 RGB565 at the panel's size, only when the game has made a new one: the memory traffic of a 32-bit picture redrawn every
 refresh slowed the emulation's cores.
 
+**Cruis'n Exotica** is a fourth APK and a tighter fit: a frame of its Zeus 2 board is 17.5 ms. The GPU draws the pictures
+(OpenGL ES 3.2, `video/zeus2_gles.cpp`), the Zeus and the sound CPU run on threads of their own, and the main CPU's usual
+floating point is a few instructions (`c3x_fastfp.h`). Of the seven tracks timed on the cabinet (the menu has twelve), five
+hold 57 frames a second and two dip to 56.5 for a moment, with 54 and 124 ms of sound lost there; each race also begins with
+a gap of 18-72 ms. It takes 55-77 seconds to start, behind a progress bar. The cabinet's wheel, pedals and buttons have not
+been tried with it yet.
+
 ```
 pc/ports/android/profile.sh                                 # once, with the cabinet on adb: a race's profile per game
-pc/ports/android/build.sh                                   # roms/ by default; CruisnUSA.apk, CruisnWorld.apk, OffRoadChallenge.apk
+pc/ports/android/build.sh                                   # roms/ by default; CruisnUSA.apk, CruisnWorld.apk, OffRoadChallenge.apk, CruisnExotica.apk
 adb install -r pc/build-android/CruisnUSA.apk
 adb push roms/crusnusa.zip /storage/<card>/Android/data/com.kaddington.midvrecomp.usa/files/
 adb shell am start -n com.kaddington.midvrecomp.usa/com.kaddington.midvrecomp.MidvActivity
@@ -233,7 +240,7 @@ Challenge START is also the nitro, as on its own cabinet.
 A launcher can give the operator's settings as extras: `free_play` (0, 1), `attract_sound` (0, 1) and `difficulty` (0-9,
 Off Road Challenge 0-10), e.g. `--es difficulty 7`. They are written to the game's CMOS at each start; without them its
 service menu decides. The power-up is not shown, and its long tests (the ROMs' checksums, the texture RAM) are left out:
-2 to 5 seconds to the attract mode instead of 7 to 9.
+2 to 5 seconds to the attract mode instead of 7 to 9 (the V-Unit games; Cruis'n Exotica above).
 
 The profile (`profile.sh`) lays each game's recompiled program out with its hot code together: the A53's 32 KB
 instruction cache is what limits a program of tens of megabytes. Off Road Challenge needs it (24 -> 12 ms a frame); the

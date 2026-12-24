@@ -43,7 +43,7 @@ zeus2_device::zeus2_device()
 // The fallback covers the frames before the game programs the CRTC, when both read zero.
 attotime zeus2_device::time_until_line(uint32_t line, const attotime &fallback) const
 {
-	line <<= m_yScale;
+	line <<= timing_scale();
 	if (line > screen().visible_area().bottom() && line < screen().height())
 		return screen().time_until_pos(line);
 	return fallback;
@@ -53,7 +53,7 @@ void zeus2_device::rearm_vsync()
 {
 	m_vsync(CLEAR_LINE);
 	vsync_stop_timer->adjust(attotime::never);
-	vsync_start_timer->adjust(time_until_line(m_zeusbase[0x35] >> 16, screen().time_until_vblank_start()));
+	vsync_start_timer->adjust(time_until_line(timing_regs()[0x35] >> 16, screen().time_until_vblank_start()));
 }
 
 void zeus2_device::vsync_stop(int32_t)
@@ -63,11 +63,9 @@ void zeus2_device::vsync_stop(int32_t)
 
 void zeus2_device::vsync_start(int32_t)
 {
-	m_full2d_shown = m_full2d;   // (the picture just drawn: one 2D picture over all of it, render_poly)
-	m_full2d = false;
-	sky_period_update();
+	if (m_ring) m_ring->push({kOpVblank, 0}); else picture_vblank();
 	m_vsync(ASSERT_LINE);
-	vsync_stop_timer->adjust(time_until_line(m_zeusbase[0x36] & 0xffff, screen().time_until_vblank_end()));
+	vsync_stop_timer->adjust(time_until_line(timing_regs()[0x36] & 0xffff, screen().time_until_vblank_end()));
 }
 
 // The sky band (Cruis'n Exotica): a row of tiles drawn with the depth clear - above the ground they are the picture's
@@ -104,8 +102,105 @@ void zeus2_device::sky_period_update()
 	m_sky_tile_w = w;
 }
 
+void zeus2_device::picture_vblank()
+{
+	m_full2d_shown = m_full2d;   // (the picture just drawn: one 2D picture over all of it, render_poly)
+	m_full2d = false;
+	sky_period_update();
+}
+
+// ---- the device in two halves (zeus2.h, split_start)
+
+void zeus2_device::split_start(int core)
+{
+	std::copy(std::begin(m_zeusbase), std::end(m_zeusbase), m_front);
+	m_front_scale = m_yScale;
+	m_front_left = 0;
+	m_int_armed = false;
+	m_ring = std::make_unique<RingWorker<RingItem>>(1u << 16, core, [this](const RingItem &it) { split_run(it); });
+	m_frame_mark = m_ring->mark();
+}
+
+void zeus2_device::split_run(const RingItem &it)
+{
+	if (it.op < 0x80) { zeus2_register32_w(it.op, it.data, 0); return; }
+	switch (it.op & 0xff)
+	{
+	case kOpVblank: picture_vblank(); break;
+	case kOpHud: m_hud_shown = it.data != 0; break;
+	case kOpFrame: if (on_frame_end) on_frame_end(); break;
+	case kOpRows: if (on_rows) on_rows(int(it.data & 0xffff), int(it.data >> 16), int((it.op >> 8) & 0x3ff), int((it.op >> 18) & 0x3ff)); break;
+	}
+}
+
+void zeus2_device::split_frame_end()
+{
+	m_ring->push({kOpFrame, 0});
+	m_ring->wait(m_frame_mark);   // (flushes)
+	m_frame_mark = m_ring->mark();
+}
+
+// how many words follow a FIFO command's first (zeus2_fifo_process, Cruis'n Exotica's)
+static uint32_t fifo_words_after(uint32_t first)
+{
+	switch (first >> 24)
+	{
+	case 0x00: return ((first >> 16) & 0x7f) == 0 ? 0 : 1;
+	case 0x05: case 0x1d: case 0x17: case 0x23: case 0x24: case 0x2d: case 0xb7: return 1;
+	case 0x10: case 0x15: case 0x16: case 0x14: case 0x1c: case 0x1b: return 3;
+	case 0x07: return 12;
+	case 0x08: return 13;
+	case 0x38: return 11;
+	default: return 0;
+	}
+}
+
+void zeus2_device::front_register(uint32_t offset, uint32_t data)
+{
+	m_front[offset] = data;
+	if (offset == 0x10 && (data & 0x20))
+	{
+		m_front_scale = (((m_front[0x39] >> 16) & 0xfff) < 0x100) ? 0 : 1;
+		configure_screen(m_front, m_front_scale);
+	}
+	else if (offset == 0x38)
+		screen().update_partial(screen().vpos());   // (its rows go into the ring before the register: from the old address)
+}
+
+void zeus2_device::front_write(offs_t offset, uint32_t data)
+{
+	if (offset != 0x08) front_register(offset, data);
+	else if (m_front_left == 0) { m_front_cmd = data; m_front_left = fifo_words_after(data); }
+	else if (--m_front_left == 0 && ((m_front_cmd >> 24) == 0x00 || (m_front_cmd >> 24) == 0x05))
+	{
+		const uint32_t reg = (m_front_cmd >> 16) & 0x7f;
+		if (reg != 0x08) front_register(reg, data);
+	}
+	m_ring->push({uint32_t(offset), data});
+	if (offset == 0x08) arm_int();
+}
+
+// The interrupt 20 us after the last FIFO word. Every word puts it off; the timer itself stays where it was set and is
+// set again when it fires too early: setting it for each of a picture's 4,800 words ended a time slice each.
+void zeus2_device::arm_int()
+{
+	m_int_exec = m_sched->executing_device();
+	if (m_int_exec) m_int_cycles = m_int_exec->total_cycles();   // (a time costs a division and more, for each word)
+	else m_int_at = m_sched->time() + attotime::from_usec(20);
+	if (m_int_armed) return;
+	m_int_armed = true;
+	int_timer->adjust(attotime::from_usec(20));
+}
+
 void zeus2_device::int_timer_callback(int32_t)
 {
+	if (m_ring)
+	{
+		const attotime t = m_sched->time();
+		if (m_int_exec) m_int_at = m_int_exec->local_time() - m_int_exec->cycles_to_attotime(m_int_exec->total_cycles() - m_int_cycles) + attotime::from_usec(20);
+		if (t < m_int_at) { int_timer->adjust(m_int_at - t); return; }
+		m_int_armed = false;
+	}
 	//m_maincpu->set_input_line(2, ASSERT_LINE);
 	m_irq(ASSERT_LINE);
 }
@@ -326,6 +421,7 @@ void zeus2_device::hd_fill(uint32_t addr, uint32_t n, uint32_t color, bool depth
 
 uint32_t zeus2_device::zeus2_r(offs_t offset)
 {
+	if (m_ring && offset != 0x00 && offset != 0x01 && offset != 0x07 && offset != 0x54) m_ring->sync();
 	int logit = (offset != 0x00 && offset != 0x01 &&
 		offset != 0x18 && offset != 0x19 && offset != 0x48 && offset != 0x49
 		&& offset != 0x54 && offset != 0x58 && offset != 0x59 && offset != 0x5a
@@ -379,7 +475,7 @@ uint32_t zeus2_device::zeus2_r(offs_t offset)
 
 		case 0x54:
 			// VCOUNT is in unscaled lines. Scale the count back in MAME's fake interlaced mode
-			result = ((screen().vpos() >> m_yScale) << 16);
+			result = ((screen().vpos() >> timing_scale()) << 16);
 			break;
 	}
 
@@ -399,6 +495,7 @@ uint32_t zeus2_device::zeus2_r(offs_t offset)
 
 void zeus2_device::zeus2_w(offs_t offset, uint32_t data)
 {
+	if (m_ring) { front_write(offset, data); return; }
 	int logit = (offset != 0x08 &&
 					 offset != 0x18 && offset != 0x19 && (offset != 0x20 || data != 0) &&
 					 offset != 0x35 && offset != 0x36 && offset != 0x37 &&
@@ -465,6 +562,22 @@ if (regdata_count[offset] < 256)
  *
  *************************************/
 
+// the CRTC as the registers program it
+void zeus2_device::configure_screen(const uint32_t *r, int scale)
+{
+	const int hor = ((r[0x34] & 0xffff) - (r[0x33] >> 16)) << scale;
+	const int ver = ((r[0x35] & 0xffff) + 1) << scale;
+	const int vtotal = (r[0x37] & 0xffff) << scale;
+	const int htotal = (r[0x34] >> 16) << scale;
+	const zeus2c::rectangle visarea(0, hor - 1, 0, ver - 1);
+	// Dot clock is the PLL's 100MHz VCO (video clock x3/2) over reg 0x31's divider, held less one
+	// Interlaced mode doubles both totals (2x*2y), so x4 to scan both fields in one std-res field time
+	const XTAL dotclk = ZEUS2_VIDEO_CLOCK * 3 / 2 / (((r[0x31] >> 16) & 0xff) + 1) * (scale ? 4 : 1);
+	screen().configure(htotal, vtotal, visarea, xtal_ticks(htotal * vtotal, dotclk));
+	// re-time vertical sync against the mode just programmed
+	rearm_vsync();
+}
+
 void zeus2_device::zeus2_register_update(offs_t offset, uint32_t oldval, int logit)
 {
 	/* handle the writes; only trigger on low accesses */
@@ -477,7 +590,7 @@ void zeus2_device::zeus2_register_update(offs_t offset, uint32_t oldval, int log
 
 		/* set the interrupt signal to indicate we can handle more */
 		// Not sure how much to time to put here
-		int_timer->adjust(attotime::from_usec(20));
+		if (!m_ring) int_timer->adjust(attotime::from_usec(20));
 		break;
 
 	case 0x10:
@@ -487,20 +600,11 @@ void zeus2_device::zeus2_register_update(offs_t offset, uint32_t oldval, int log
 		if (m_zeusbase[0x10] & 0x20)
 		{
 			m_yScale = (((m_zeusbase[0x39] >> 16) & 0xfff) < 0x100) ? 0 : 1;
-			int hor = ((m_zeusbase[0x34] & 0xffff) - (m_zeusbase[0x33] >> 16)) << m_yScale;
-			int ver = ((m_zeusbase[0x35] & 0xffff) + 1) << m_yScale;
-			int vtotal = (m_zeusbase[0x37] & 0xffff) << m_yScale;
-			int htotal = (m_zeusbase[0x34] >> 16) << m_yScale;
-			//rectangle visarea((m_zeusbase[0x33] >> 16) << m_yScale, htotal - 1, 0, (m_zeusbase[0x35] & 0xffff) << m_yScale);
-			zeus2c::rectangle visarea(0, hor - 1, 0, ver - 1);
-			// Dot clock is the PLL's 100MHz VCO (video clock x3/2) over reg 0x31's divider, held less one
-			// Interlaced mode doubles both totals (2x*2y), so x4 to scan both fields in one std-res field time
-			const XTAL dotclk = ZEUS2_VIDEO_CLOCK * 3 / 2 / (((m_zeusbase[0x31] >> 16) & 0xff) + 1) * (m_yScale ? 4 : 1);
-			screen().configure(htotal, vtotal, visarea, xtal_ticks(htotal * vtotal, dotclk));
-			zeus_cliprect = visarea;
+			const int hor = ((m_zeusbase[0x34] & 0xffff) - (m_zeusbase[0x33] >> 16)) << m_yScale;
+			const int ver = ((m_zeusbase[0x35] & 0xffff) + 1) << m_yScale;
+			zeus_cliprect = zeus2c::rectangle(0, hor - 1, 0, ver - 1);
 			zeus_cliprect.set_origin(0, zeus_cliprect.top());
-			// re-time vertical sync against the mode just programmed
-			rearm_vsync();
+			if (!m_ring) configure_screen(m_zeusbase, m_yScale);
 		}
 		break;
 
@@ -584,7 +688,7 @@ void zeus2_device::zeus2_register_update(offs_t offset, uint32_t oldval, int log
 	{
 		uint32_t temp = m_zeusbase[0x38];
 		m_zeusbase[0x38] = oldval;
-		screen().update_partial(screen().vpos());
+		if (!m_ring) screen().update_partial(screen().vpos());
 				log_fifo = ALWAYS_LOG_FIFO;
 		m_zeusbase[0x38] = temp;
 	}

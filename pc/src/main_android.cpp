@@ -1,12 +1,13 @@
 // The game program for Android, made for the Arcade1Up Ridge Racer cabinet (a MediaTek MT8168: four Cortex-A53s, 32-bit
-// Android 10, a 1280x960 panel at 63.65 Hz, a wheel and two pedals) - Cruis'n USA and Cruis'n World. The games' code
+// Android 10, a 1280x960 panel at 63.65 Hz, a wheel and two pedals) - Cruis'n USA, Cruis'n World, Off Road Challenge and,
+// on another board (main_android_zeus2.hxx), Cruis'n Exotica. The games' code
 // runs as everywhere: the recompiled program of the version, static and strict (tools/recomp; the modules are libraries
 // of the APK). The machine's work is spread over the cores as Keisho does it on this cabinet:
 //   core 1  the main CPU (this thread)          core 2  the rasteriser (MidVUnit::raster_thread)
 //   core 3  the sound CPU, a frame behind        core 0  the system, the picture (GLES 3), the sound output (AAudio)
 // The picture is the boards' own software one; the palette is looked up on the GPU (MidVUnit::palette_on_display).
 //
-// Each game is an APK of its own (assets/game.txt names it; the launch extra `game` = usa | world | offroad overrides).
+// Each game is an APK of its own (assets/game.txt names it; the launch extra `game` = usa | world | offroad | exotica overrides).
 // Off Road Challenge: START is also the nitro (the game's own button), VIEW its three views as in the Cruis'n games. Its ROM
 // set comes with it (assets/roms) and is copied to the app's folder on the first start; the saves (NVRAM, the pedals'
 // travel) are kept there too.
@@ -45,10 +46,14 @@
 #include "audio/dcs.h"
 #include "machine/cmos.h"
 #include "machine/midvunit.h"
+#include "machine/exotica_pilot.h"
+#include "machine/midzeus2.h"
 #include "machine/offroad_pilot.h"
 #include "machine/telemetry.h"
 #include "machine/recomp_module.h"
 #include "platform/os.h"
+#include "audio/dcs2.h"
+#include "video/zeus2_gles.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "midv", __VA_ARGS__)
 
@@ -227,21 +232,17 @@ GLuint compile(GLenum type, const char *src)
 	return s;
 }
 
-void render_thread()
+// the window's format: RGB565 (exactly: eglChooseConfig sorts deeper ones first) or 32 bits
+EGLConfig pick_config(EGLDisplay dpy, bool rgb565, EGLint &native_format)
 {
-	os::pin_thread_to_core(0);   // (the emulation's threads have cores 1-3)
-	EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-	eglInitialize(dpy, nullptr, nullptr);
-	const bool hw = g_hwscale.load();
-	const EGLint cfg8[] = {EGL_RENDERABLE_TYPE, 0x40 /* EGL_OPENGL_ES3_BIT */, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+	const EGLint cfg8[] = {EGL_RENDERABLE_TYPE, 0x40 /* EGL_OPENGL_ES3_BIT */, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
 	                       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
-	const EGLint cfg565[] = {EGL_RENDERABLE_TYPE, 0x40, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+	const EGLint cfg565[] = {EGL_RENDERABLE_TYPE, 0x40, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
 	                         EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 6, EGL_BLUE_SIZE, 5, EGL_ALPHA_SIZE, 0, EGL_NONE};
 	EGLConfig cfg = nullptr;
 	EGLint n = 0;
-	if (hw && g_buf565)
+	if (rgb565)
 	{
-		// (exactly 5-6-5: eglChooseConfig sorts deeper ones first)
 		EGLConfig all[64];
 		eglChooseConfig(dpy, cfg565, all, 64, &n);
 		for (EGLint i = 0; i < n && !cfg; i++)
@@ -253,8 +254,18 @@ void render_thread()
 		}
 	}
 	if (!cfg) eglChooseConfig(dpy, cfg8, &cfg, 1, &n);
-	EGLint native_format = 0;
 	eglGetConfigAttrib(dpy, cfg, EGL_NATIVE_VISUAL_ID, &native_format);
+	return cfg;
+}
+
+void render_thread()
+{
+	os::pin_thread_to_core(0);   // (the emulation's threads have cores 1-3)
+	EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	eglInitialize(dpy, nullptr, nullptr);
+	const bool hw = g_hwscale.load();
+	EGLint native_format = 0;
+	EGLConfig cfg = pick_config(dpy, hw && g_buf565, native_format);
 	const EGLint ctx_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
 	EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
 	EGLSurface surf = EGL_NO_SURFACE;
@@ -414,11 +425,12 @@ void render_thread()
 	eglTerminate(dpy);
 }
 
-// ---- the sound: the board's mono at its rate, taken to the device's 48 kHz stereo in AAudio's callback
+// ---- the sound: the board's, mono (Cruis'n Exotica's stereo) at its rate, taken to the device's 48 kHz stereo in AAudio's callback
 struct Sound
 {
-	static constexpr uint32_t kRing = 1 << 16;   // source samples
-	std::vector<int16_t> ring = std::vector<int16_t>(kRing);
+	static constexpr uint32_t kRing = 1 << 16;   // source frames
+	int channels = 1;                             // (set before the first push)
+	std::vector<int16_t> ring = std::vector<int16_t>(size_t(kRing) * 2);
 	std::atomic<uint32_t> head{0}, tail{0};       // (written by the emulation, by the callback)
 	std::atomic<double> src_rate{0.0};
 	double pos = 0.0;                             // (the callback's) fraction between tail and tail + 1
@@ -433,7 +445,9 @@ struct Sound
 		for (int i = 0; i < n; i++)
 		{
 			if (h - tail.load(std::memory_order_acquire) >= kRing - 1) break;   // (full: the rest dropped)
-			ring[h & (kRing - 1)] = b[i];
+			const uint32_t at = (h & (kRing - 1)) * 2;
+			ring[at] = b[i * channels];
+			ring[at + 1] = b[i * channels + channels - 1];
 			h++;
 		}
 		head.store(h, std::memory_order_release);
@@ -445,6 +459,8 @@ struct Sound
 	}
 	static aaudio_data_callback_result_t callback(AAudioStream *, void *user, void *data, int32_t frames)
 	{
+		static thread_local bool placed = false;
+		if (!placed) { placed = true; os::pin_thread_to_core(0); }   // (it had the core of the thread that opened the stream: the main CPU's)
 		auto *s = static_cast<Sound *>(user);
 		auto *out = static_cast<int16_t *>(data);
 		const double r = s->src_rate.load();
@@ -453,16 +469,18 @@ struct Sound
 		const double step = r > 0 ? r / double(s->out_rate) : 0.0;
 		for (int32_t i = 0; i < frames; i++)
 		{
-			int16_t v = 0;
+			int16_t l = 0, r2 = 0;
 			if (step > 0 && h - t < 2) s->starved.fetch_add(1, std::memory_order_relaxed);
 			if (step > 0 && h - t >= 2)
 			{
-				const double a = s->ring[t & (kRing - 1)], b = s->ring[(t + 1) & (kRing - 1)];
-				v = int16_t(a + (b - a) * s->pos);
+				const int16_t *a = &s->ring[(t & (kRing - 1)) * 2], *b = &s->ring[((t + 1) & (kRing - 1)) * 2];
+				l = int16_t(a[0] + (b[0] - a[0]) * s->pos);
+				r2 = int16_t(a[1] + (b[1] - a[1]) * s->pos);
 				s->pos += step;
 				while (s->pos >= 1.0 && h - t >= 2) { s->pos -= 1.0; t++; }
 			}
-			out[2 * i] = out[2 * i + 1] = v;
+			out[2 * i] = l;
+			out[2 * i + 1] = r2;
 		}
 		s->tail.store(t, std::memory_order_release);
 		return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -499,6 +517,7 @@ std::string g_floors_path;
 
 void cabinet_reader()
 {
+	os::pin_thread_to_core(0);   // (a thread starts on its maker's core: that is the main CPU's)
 	const int analog = open("/dev/umidokey3", O_RDONLY), buttons = open("/dev/umidokey", O_RDONLY);
 	while (!g_quit.load())
 	{
@@ -638,9 +657,8 @@ struct Controls
 	int quit_held = 0, test_held = 0;
 	uint16_t prev_buttons = 0;
 
-	void apply(MidVUnit &m, uint16_t dsw)
+	void apply(MachineInputs &in, uint16_t dsw)
 	{
-		MachineInputs &in = m.inputs;
 		in = MachineInputs{};
 		in.dsw = dsw;
 		auto key = [&](int c) { return c >= 0 && c < int(sizeof g_keys) && g_keys[c]; };
@@ -691,6 +709,17 @@ struct Controls
 	}
 };
 
+#include "main_android_zeus2.hxx"
+
+}
+
+// The process ends with the game: Android would keep it, and the next start would find this one's state in it (g_quit
+// set: back in the launcher at once). Only when the activity has left the front, so that it is not taken for a crash.
+static void leave()
+{
+	ANativeActivity_finish(g_app->activity);
+	for (int i = 0; i < 40 && !g_paused.load() && !g_app->destroyRequested; i++) read_events(true);
+	_exit(0);
 }
 
 void android_main(android_app *app)
@@ -716,10 +745,10 @@ void android_main(android_app *app)
 			AAsset_close(a);
 		}
 	if (game.empty()) game = "usa";
-	const bool world = game == "world", offroad = game == "offroad";
-	const std::string version = world ? "world-2.5" : offroad ? "offroad-1.63" : "4.5";
-	const std::string zip = world ? "crusnwld.zip" : offroad ? "offroadc.zip" : "crusnusa.zip";
-	LOG("%s: version %s", world ? "Cruis'n World" : offroad ? "Off Road Challenge" : "Cruis'n USA", version.c_str());
+	const bool world = game == "world", offroad = game == "offroad", exotica = game == "exotica";
+	const std::string version = exotica ? "exotica-2.4" : world ? "world-2.5" : offroad ? "offroad-1.63" : "4.5";
+	const std::string zip = exotica ? "crusnexo.zip" : world ? "crusnwld.zip" : offroad ? "offroadc.zip" : "crusnusa.zip";
+	LOG("%s: version %s", exotica ? "Cruis'n Exotica" : world ? "Cruis'n World" : offroad ? "Off Road Challenge" : "Cruis'n USA", version.c_str());
 	// The ROM set: the launch's extra `rom`, the app's own folder on a memory card or the phone's shared storage
 	// (/storage/<volume>/Android/data/<package>/files: no permission needed, and adb can put it there), the app's
 	// internal folder - or the APK's own copy (a build with INCLUDE_ROMS=1), copied to the internal folder once.
@@ -755,8 +784,15 @@ void android_main(android_app *app)
 	g_hwscale.store(intent_option("hwscale") != "0");
 	if (const std::string b = intent_option("buf"); !b.empty()) std::sscanf(b.c_str(), "%dx%d", &kBufW, &kBufH);
 	if (intent_option("fmt") == "8888") g_buf565 = false;
-	std::thread renderer(render_thread);
 	start_cabinet();
+	if (exotica)
+	{
+		if (intent_option("fmt") != "565") g_buf565 = false;   // (its colours are finer than 5 bits)
+		run_exotica(data, rom, core_raster, core_dcs);
+		save_floors();
+		leave();
+	}
+	std::thread renderer(render_thread);
 
 	// the recompiled program: a library of the APK (lib/armeabi-v7a, found by its name)
 	std::string err;
@@ -830,7 +866,7 @@ void android_main(android_app *app)
 		// (behind from below half the queue until seven eighths of it again: see g_behind)
 		if (q >= 0 && q < queue_s * 0.5) g_behind.store(true);
 		else if (q >= queue_s * 0.875) g_behind.store(false);
-		controls.apply(*m, dsw);
+		controls.apply(m->inputs, dsw);
 		if (autoplay)
 		{
 			const uint64_t f = played++;
@@ -886,9 +922,5 @@ void android_main(android_app *app)
 	g_pic_cv.notify_all();
 	renderer.join();
 	m.reset();
-	// The process ends with the game: Android would keep it, and the next start would find this one's state in it (g_quit
-	// set: back in the launcher at once). Only when the activity has left the front, so that it is not taken for a crash.
-	ANativeActivity_finish(app->activity);
-	for (int i = 0; i < 40 && !g_paused.load() && !app->destroyRequested; i++) read_events(true);
-	_exit(0);
+	leave();
 }

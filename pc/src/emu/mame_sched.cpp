@@ -7,8 +7,39 @@
 namespace msched {
 
 namespace {
+#if UINTPTR_MAX > 0xffffffffu
 inline uint32_t divu_64x32_rem(uint64_t a, uint32_t b, uint32_t &rem) { rem = uint32_t(a % b); return uint32_t(a / b); }
 inline uint32_t divu_64x32(uint64_t a, uint32_t b) { return uint32_t(a / b); }
+inline uint64_t divu_64x64(uint64_t a, uint64_t b) { return a / b; }
+#else
+// A 32-bit processor divides 64 bits in a library routine of a hundred steps and more (a tenth of Cruis'n Exotica's time
+// on the cabinet's Cortex-A53). The quotients here fit 32 bits: a double's division gives them to within one, and the
+// remainder, exact in integers, puts that right - the same results.
+inline double u64d(uint64_t a) { return double(uint32_t(a >> 32)) * 4294967296.0 + double(uint32_t(a)); }
+inline uint32_t divu_64x32_rem(uint64_t a, uint32_t b, uint32_t &rem)
+{
+	if (!(a >> 32)) { rem = uint32_t(a) % b; return uint32_t(a) / b; }
+	if (uint32_t(a >> 32) >= b) { rem = uint32_t(a % b); return uint32_t(a / b); }
+	const double qd = u64d(a) / double(b);
+	uint32_t q = qd >= 4294967295.0 ? 4294967295u : uint32_t(qd);
+	int64_t r = int64_t(a - uint64_t(q) * b);
+	while (r < 0) { q--; r += b; }
+	while (r >= int64_t(b)) { q++; r -= b; }
+	rem = uint32_t(r);
+	return q;
+}
+inline uint32_t divu_64x32(uint64_t a, uint32_t b) { uint32_t r; return divu_64x32_rem(a, b, r); }
+inline uint64_t divu_64x64(uint64_t a, uint64_t b)
+{
+	const double qd = u64d(a) / u64d(b);
+	if (qd >= 4294967290.0 || b >> 62) return a / b;
+	uint32_t q = uint32_t(qd);
+	int64_t r = int64_t(a - uint64_t(q) * b);
+	while (r < 0) { q--; r += int64_t(b); }
+	while (r >= int64_t(b)) { q++; r -= int64_t(b); }
+	return q;
+}
+#endif
 inline uint64_t mulu_32x32(uint32_t a, uint32_t b) { return uint64_t(a) * b; }
 inline int64_t mul_32x32(int32_t a, int32_t b) { return int64_t(a) * b; }
 }
@@ -79,7 +110,13 @@ attotime &attotime::operator/=(uint32_t factor)
 
 uint64_t attotime::as_ticks(uint32_t frequency) const
 {
-	const uint32_t fracticks = uint32_t((attotime(0, m_attoseconds) * frequency).m_seconds);
+	// The whole ticks in the fraction of a second, rounded down: a double's estimate is within one of them, and what is
+	// left over (it fits 64 bits, so the products may wrap) puts it right.
+	const double est = (double(uint32_t(uint64_t(m_attoseconds) >> 32)) * 4294967296.0 + double(uint32_t(m_attoseconds))) * 1e-18 * double(frequency);
+	uint32_t fracticks = uint32_t(est);
+	int64_t left = int64_t(uint64_t(m_attoseconds) * frequency - uint64_t(fracticks) * uint64_t(ATTOSECONDS_PER_SECOND));
+	if (left < 0) fracticks--;
+	else if (left >= ATTOSECONDS_PER_SECOND) fracticks++;
 	return mulu_32x32(uint32_t(m_seconds), frequency) + fracticks;
 }
 
@@ -169,7 +206,7 @@ attotime exec_device::clocks_to_attotime(uint64_t clocks) const
 
 uint64_t exec_device::attotime_to_clocks(const attotime &d) const
 {
-	return mulu_32x32(uint32_t(d.seconds()), m_clock) + uint64_t(d.attoseconds()) / uint64_t(m_attoseconds_per_clock);
+	return mulu_32x32(uint32_t(d.seconds()), m_clock) + divu_64x64(uint64_t(d.attoseconds()), uint64_t(m_attoseconds_per_clock));
 }
 
 attotime exec_device::local_time() const

@@ -466,6 +466,8 @@ int tms320c3x_device::run(int cycles)
 				}
 				// From one block straight to the next, as long as this loop would have got there with nothing else to
 				// do: time left, no repeat block, no hook, a block that is already compiled, fits and is unchanged.
+				C3xRecompFn next = nullptr;   // (the block to run is known from m_jit_direct: b is not looked at)
+				const bool direct = !recomp_collect && !jit_stats;
 				for (;;)
 				{
 					jit_blocks_run++;
@@ -475,7 +477,8 @@ int tms320c3x_device::run(int cycles)
 						for (uint32_t w = 0; w < b->count && b->pc + w < kJitSpan; w++) m_recomp_ran[b->pc + w] = 1;
 					}
 					if (jit_stats) { jit_insts_run += b->count; jit_calls_run += b->calls; if (!b->rfn && !b->rpart) { jit_translated_run++; jit_translated_insts += b->count; if (recomp_missed) recomp_missed->push_back(b->pc | 0x40000000u); } }
-					if (b->rfn) { for (void *f = b->rfn(this); f; f = reinterpret_cast<C3xRecompFn>(f)(this)) {} }
+					if (next) { for (void *f = next(this); f; f = reinterpret_cast<C3xRecompFn>(f)(this)) {} next = nullptr; }
+					else if (b->rfn) { for (void *f = b->rfn(this); f; f = reinterpret_cast<C3xRecompFn>(f)(this)) {} }
 					else if (b->rpart) { recomp_part_runs++; if (IREG(TMR_ST) & RMFLAG) recomp_rep_part_runs++; b->rpart(this, b->rfrom, b->rto); }
 					else b->code(this);
 					// In repeat mode too: only the repeat block's end (the step above) and a block it ends inside of are the
@@ -485,12 +488,22 @@ int tms320c3x_device::run(int cycles)
 					if (m_icount <= 0 || m_is_lopower || m_pc > 0xffffff || hook_filter[m_pc & kHookMask]) break;
 					const bool rm = (IREG(TMR_ST) & RMFLAG) != 0;
 					if (rm && m_pc == IREG(TMR_RE) + 1) break;
+					if (direct && m_pc < kJitSpan)
+					{
+						const JitDirect &d = m_jit_direct[m_pc];
+						if (d.fn && d.gen == m_jit_pagegen[m_pc >> PAGE_SHIFT] && m_icount >= d.count && !(rm && uint32_t(IREG(TMR_RE) - m_pc) < uint32_t(d.rep_span)))
+						{
+							next = d.fn;
+							continue;
+						}
+					}
 					const uint32_t *t = m_jit_ipage[0][m_pc >> PAGE_SHIFT];
 					const uint32_t ni = t ? t[m_pc & (PAGE_WORDS - 1)] : 0;
 					if (ni == 0 || ni == kJitNone) break;
 					b = &m_jit_blocks[ni];
 					if (m_icount < b->count || b->interp || !jit_valid(b)) break;
 					if (rm && uint32_t(IREG(TMR_RE) - m_pc) < uint32_t(b->rep_span)) break;
+					if (direct && b->rfn && !b->compare && m_pc < kJitSpan) m_jit_direct[m_pc] = {b->rfn, *b->genp, b->count, b->rep_span};
 				}
 				continue;
 			}

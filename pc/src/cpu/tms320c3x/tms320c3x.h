@@ -282,6 +282,11 @@ protected:
 	void addf(tmsreg &dst, tmsreg &src1, tmsreg &src2);
 	void subf(tmsreg &dst, tmsreg &src1, tmsreg &src2);
 	void mpyf(tmsreg &dst, tmsreg &src1, tmsreg &src2);
+#ifdef C3X_FAST_FP   // (every case, for those the fast way leaves: 320c3x_ops.ipp)
+	void addf_full(tmsreg &dst, tmsreg &src1, tmsreg &src2);
+	void subf_full(tmsreg &dst, tmsreg &src1, tmsreg &src2);
+	void mpyf_full(tmsreg &dst, tmsreg &src1, tmsreg &src2);
+#endif
 	void norm(tmsreg &dst, tmsreg &src);
 
 	// memory addressing
@@ -856,7 +861,7 @@ protected:
 	static constexpr uint32_t kJitSpan = 0x20000;         // blocks exist for code in the first 128K words (the game's program RAM)
 	static constexpr uint32_t kJitNone = 0xffffffffu;
 	static constexpr int kRegST = 21, kRegRE = 26;        // (TMR_ST, TMR_RE)
-	struct JitBlock
+	struct alignas(64) JitBlock   // (what the run loop reads for each block: all in one line of the cache)
 	{
 		void (*code)(tms320c3x_device *) = nullptr;
 		const uint32_t *source = nullptr;                 // where the block's opcodes are in memory
@@ -876,6 +881,11 @@ protected:
 		uint32_t words[kJitMax] = {};                     // ...and what they were when it was compiled
 	};
 	CRUISN_VECTOR(JitBlock) m_jit_blocks;
+	// The recompiled block at each address with all that the run loop tests, in one place: a return from a routine of the
+	// game comes back to the loop, some 9000 times a frame in Cruis'n Exotica, and the slot, the block and its count, each
+	// in another line of memory, cost the cabinet's processor a tenth of its time. Good while gen is the page's write count.
+	struct JitDirect { C3xRecompFn fn = nullptr; uint32_t gen = 0; uint16_t count = 0, rep_span = 0; };
+	CRUISN_VECTOR(JitDirect) m_jit_direct;
 	// address -> block (0 not compiled yet, kJitNone nothing to compile): [0] blocks, [1] one-step blocks; a table per page
 	uint32_t *m_jit_ipage[2][PAGE_COUNT] = {};
 	CRUISN_VECTOR(std::unique_ptr<uint32_t[]>) m_jit_istore;

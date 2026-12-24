@@ -121,6 +121,12 @@ MidZeus2::MidZeus2()
 		const msched::rect &v = m_screen->visible_area();
 		const int x1 = std::min(v.right(), FRAME_STRIDE - 1);
 		const int last = std::min(y1, 1023);
+		if (m_zeus->split())
+		{
+			if (m_zeus->set_up()) m_shown = true;
+			m_zeus->split_rows(y0, last, v.left(), x1);
+			return;
+		}
 		if (m_zeus->screen_update(m_frame.data(), FRAME_STRIDE, y0, last, v.left(), x1))
 			m_shown = true;
 		else
@@ -139,6 +145,13 @@ MidZeus2::MidZeus2()
 	m_zeus->m_vsync = [this](int s) { vsync_changed(s); };
 	m_zeus->m_irq = [this](int) { m_exec->set_input_line(TMS320C3X_IRQ2, ASSERT_LINE); };   // (midzeus2_state::zeus_irq)
 	m_zeus->device_start();
+	m_zeus->on_rows = [this](int y0, int y1, int x0, int x1) {
+		if (!m_zeus->screen_update(m_frame.data(), FRAME_STRIDE, y0, y1, x0, x1))
+			for (int y = y0; y <= y1; y++) std::fill_n(&m_frame[size_t(y) * FRAME_STRIDE], FRAME_STRIDE, 0u);
+		if (m_zeus->hd_on() && size_t(y1 + 1) * m_zeus->m_hd_scale * m_hd_stride <= m_hd_frame.size())
+			m_zeus->screen_update_hd(m_hd_frame.data(), m_hd_stride, y0, y1);
+	};
+	m_zeus->on_frame_end = [this]() { if (on_picture) on_picture(); };
 	// (dcs: in load_roms, which makes the board)
 
 	// m48t35: the second, and the watchdog (never)
@@ -155,7 +168,106 @@ MidZeus2::MidZeus2()
 		t = m_sched->timer_alloc([](int32_t) {});
 }
 
-MidZeus2::~MidZeus2() = default;
+MidZeus2::~MidZeus2()
+{
+	m_zeus->split_stop();
+	m_dcs_ring.reset();
+}
+
+// ---- the sound board's thread (threads) --------------------------------------------------------------------------------
+
+// an item: the board runs up to its time, then what it says is done to it
+void MidZeus2::dcs_run(const DcsItem &it)
+{
+	m_dcs_item = it;
+	m_dcs_stopped = false;
+	m_dcs_stop->adjust(it.at - m_dcs_sched->time());
+	while (!m_dcs_stopped) m_dcs_sched->timeslice();
+}
+
+void MidZeus2::frame_sync()
+{
+	m_zeus->split_sync();
+	if (m_dcs_ring) m_dcs_ring->sync();
+}
+
+// The main loop waits for the vertical blank on a word of RAM that its interrupt clears (2.4: 82A0): LDI 1,R1 /
+// STI R1,(w) / LDI (w),R0 / BNE back to the load.
+void MidZeus2::find_wait()
+{
+	m_wait_at = ~0u;
+	m_cpu->hook_pc[kWaitHook] = m_cpu->hook_pc[kWaitHook + 1] = ~0u;
+	m_sort_at = ~0u;
+	m_sort_done = false;
+	if (!threads) return;
+	// The sort (2.4: BDCB): passes over the list from the head's word until the timer's count passes R2:
+	// LDI (timer),AR4 / LDI 14h,IR0 / LDI (limit),R2 / LDI 0,R4 / LDI (head),AR0 / ... / ADDI 1,R4 / BR to the last load
+	for (uint32_t i = 0; i + 0x20 < 0x20000; i++)
+		if ((m_ram0[i] >> 16) == 0x082C && m_ram0[i + 1] == 0x08710014 && (m_ram0[i + 2] >> 16) == 0x0822 && m_ram0[i + 3] == 0x08640000 &&
+		    (m_ram0[i + 4] >> 16) == 0x0828 && m_ram0[i + 5] == 0x0840001B && m_ram0[i + 0xB] == 0x23E04140 && m_ram0[i + 0xC] == 0x6A0A000B &&
+		    m_ram0[i + 0x18] == 0x04C2C400 && m_ram0[i + 0x19] == 0x6A070006 && m_ram0[i + 0x1E] == 0x02640001 && m_ram0[i + 0x1F] == 0x6A00FFE4)
+		{
+			m_sort_head = m_ram0[i + 4] & 0xffff;
+			m_sort_at = i + 0x1E;
+			m_cpu->hook_pc[kWaitHook + 1] = m_sort_at;
+			break;
+		}
+	for (uint32_t i = 0; i + 3 < 0x20000; i++)
+		if (m_ram0[i] == 0x08610001 && (m_ram0[i + 1] >> 16) == 0x1521 && (m_ram0[i + 2] >> 16) == 0x0820 && m_ram0[i + 3] == 0x6A06FFFE &&
+		    (m_ram0[i + 1] & 0xffff) == (m_ram0[i + 2] & 0xffff))
+		{
+			m_wait_at = i + 2;
+			m_wait_word = m_ram0[i + 2] & 0xffff;
+			m_cpu->hook_pc[kWaitHook] = m_wait_at;
+			return;
+		}
+}
+
+bool MidZeus2::wait_hook()
+{
+	if (m_ram0[m_wait_word] == 0) return false;
+	waits_skipped++;
+	wait_cycles_skipped += uint64_t(std::max(0, *m_cpu->icount_ptr()));
+	m_cpu->skip_rest_of_slice();   // (nothing but an interrupt changes the word)
+	return true;
+}
+
+// At the end of a pass (the hook runs before ADDI 1,R4). When the list is in order a pass changes nothing, and all take
+// the same time, measured between two of them in one time slice: as many as fit the slice and the time up to the limit
+// are left out, whole, and the program runs the last ones itself - it goes on at the same cycle as without this.
+bool MidZeus2::sort_hook()
+{
+	bool sorted = true;
+	int n = 0;
+	uint32_t p = ram_word(ram_word(m_sort_head) + 0x1B);
+	while (p && sorted && ++n < 4096)
+	{
+		const uint32_t next = ram_word(p + 0x1B);
+		if (next && int32_t(ram_word(next + 0x14)) < int32_t(ram_word(p + 0x14))) sorted = false;
+		p = next;
+	}
+	const uint32_t timer = m_cpu->reg(12) - 0x808000;   // (AR4)
+	if (!sorted || n >= 4096 || (timer != 0x24 && timer != 0x34)) { m_sort_done = false; return false; }
+	const int left = *m_cpu->icount_ptr();
+	if (m_sort_done && m_sort_slice == m_sched->basetime() && m_sort_icount > left)
+	{
+		const int pass = m_sort_icount - left;
+		const int64_t ticks = int64_t(int32_t(m_cpu->reg(2))) - int64_t(c32_control_r(timer));
+		const bool fast = (m_c32_control[timer - 4] & 0x200) != 0;   // (c32_control_r: 15 or 10 million a second, 30 million cycles)
+		const int64_t cycles = std::min<int64_t>(ticks * (fast ? 2 : 3), left);
+		const int64_t passes = cycles / pass - 1;
+		if (passes > 0)
+		{
+			*m_cpu->icount_ptr() -= int(passes) * pass;
+			m_cpu->set_reg(4, m_cpu->reg(4) + uint32_t(passes));
+			sort_cycles_skipped += uint64_t(passes) * uint64_t(pass);
+		}
+	}
+	m_sort_done = true;
+	m_sort_slice = m_sched->basetime();
+	m_sort_icount = *m_cpu->icount_ptr();
+	return false;
+}
 
 // ---- ROMs ------------------------------------------------------------------------------------------------------------
 
@@ -211,10 +323,18 @@ bool MidZeus2::load_roms(const std::string &zip_path, const std::string &version
 
 	// the sound board: MAME's dcs2_audio_2104_device on this region, its ADSP the scheduler's second device
 	m_dcs = std::make_unique<Dcs2>(m_dcs_rom.data(), m_dcs_rom.size(), Dcs2::Variant::Rom2104);
-	m_dcs->attach(*m_sched, *m_exec);
+	if (threads) m_dcs_sched = std::make_unique<msched::scheduler>();
+	m_dcs->attach(threads ? *m_dcs_sched : *m_sched, *m_exec);
+	if (threads)
+		m_dcs_stop = m_dcs_sched->timer_alloc([this](int32_t) {
+			if (m_dcs_item.kind == 1) m_dcs->reset_w(m_dcs_item.data);
+			else if (m_dcs_item.kind == 2) m_dcs->data_w(uint16_t(m_dcs_item.data));
+			else if (m_dcs_item.kind == 3) m_dcs->ack_w();
+			m_dcs_stopped = true;
+		});
 	m_dcs->on_audio = [this](const int16_t *s, int n, double rate) { if (on_audio) on_audio(s, n, rate); };
-	m_dcs->on_output_full = [this](int s) { if (s) m_io_sound_irq |= 0x0040; else m_io_sound_irq &= ~0x0040; ioasic_update_irq(); };
-	m_dcs->on_input_empty = [this](int s) { if (s) m_io_sound_irq |= 0x0080; else m_io_sound_irq &= ~0x0080; ioasic_update_irq(); };
+	m_dcs->on_output_full = [this](int s) { if (s) m_io_sound_irq |= 0x0040; else m_io_sound_irq &= ~0x0040; if (!m_dcs_ring) ioasic_update_irq(); };
+	m_dcs->on_input_empty = [this](int s) { if (s) m_io_sound_irq |= 0x0080; else m_io_sound_irq &= ~0x0080; if (!m_dcs_ring) ioasic_update_irq(); };   // (threads: when the main CPU reads the register)
 	m_dcs->fifo_status_r = [this]() { return ioasic_fifo_status(); };
 	m_dcs->fifo_data_r = []() { return uint16_t(0); };
 
@@ -245,6 +365,8 @@ void MidZeus2::map_bank()
 
 void MidZeus2::reset()
 {
+	m_zeus->split_stop();
+	if (m_dcs_ring) m_dcs_ring->sync();
 	// midzeus_state::machine_reset: the first 0x40000 words of the program ROM are the RAM's image
 	std::copy(m_maindata.begin(), m_maindata.begin() + 0x40000, m_ram0.begin());
 	m_ram0[0] <<= 1;
@@ -262,8 +384,11 @@ void MidZeus2::reset()
 	find_link_places();
 	find_draw_distance();
 	find_ring();
+	find_wait();
 	m_cpu->on_hook = [this]() {
 		const uint32_t pc = m_cpu->pc();
+		if (pc == m_wait_at) return wait_hook();
+		if (pc == m_sort_at) return sort_hook();
 		if (pc == m_ring_at) return ring_hook();
 		if (pc == m_dd_kz_at) return dd_kz_hook();
 		if (pc == m_dd_pool_at) return dd_pool_hook();
@@ -328,6 +453,11 @@ void MidZeus2::reset()
 	// (the sound board was reset when it was made, as MAME's device_reset does; the I/O ASIC does not hold it in reset)
 	// midzeus_state::machine_reset resets the CPU again, after every device
 	m_exec->reset();
+	if (threads)
+	{
+		m_zeus->split_start(zeus_core);
+		if (!m_dcs_ring) m_dcs_ring = std::make_unique<RingWorker<DcsItem>>(1u << 10, dcs_core, [this](const DcsItem &it) { dcs_run(it); });
+	}
 }
 
 // No level of detail (no_lod). The game decides by an object's depth (its word 14h, the distance ahead of the camera
@@ -1068,6 +1198,7 @@ bool MidZeus2::run_frame()
 {
 	// MAME's run loop: timeslices until the screen's VBLANK begins (the video manager's frame update)
 	m_frame_done = false;
+	if (m_zeus->split()) m_zeus->split_hud(peek(0x78) == 1); else
 	m_zeus->m_hud_shown = peek(0x78) == 1;   // (RAM 0x78: a race is on, machine/zeus2_telemetry.cpp)
 	apply_wide_cull();
 	apply_draw_distance();
@@ -1076,7 +1207,17 @@ bool MidZeus2::run_frame()
 	fw_poll();
 	link_places_tick();
 	for (int guard = 0; guard < 10000000 && !m_frame_done; guard++)
+	{
 		m_sched->timeslice();
+		// (the sound board is told the time every quarter of a millisecond, so that it runs along)
+		if (m_dcs_ring && m_sched->basetime() - m_dcs_told >= msched::attotime::from_usec(250)) dcs_post(0, 0);
+	}
+	if (m_zeus->split())
+	{
+		m_zeus->split_frame_end();
+		m_dcs_ring->wait(m_dcs_mark);   // (a picture behind at most, too)
+		m_dcs_mark = m_dcs_ring->mark();
+	}
 	fw_flush();   // (what the picture's frame sent)
 	m_vis_w = std::min(m_screen->visible_area().width(), FRAME_STRIDE);
 	m_vis_h = std::min(m_screen->visible_area().height(), 1024);
@@ -1242,13 +1383,16 @@ uint32_t MidZeus2::ioasic_r(uint32_t off)
 		break;
 	case IOASIC_SOUNDSTAT:
 		result = 0;
+		if (m_dcs_ring) dcs_catch_up();
 		if (m_dcs) result = m_dcs->ioasic_soundstat();
 		else result = 0x48;
 		break;
 	case IOASIC_SOUNDIN:
 		result = 0;
+		if (m_dcs_ring) dcs_catch_up();
 		if (m_dcs) result = m_dcs->data_r();   // (no auto-ack on DCS2)
 		break;
+	case IOASIC_INTSTAT: if (m_dcs_ring) { dcs_catch_up(); ioasic_update_irq(); result = m_io_reg[off]; } break;
 	case IOASIC_PICIN: result = uint32_t(pic_read()) | (uint32_t(pic_status_r()) << 8); break;
 	default: break;
 	}
@@ -1277,11 +1421,11 @@ void MidZeus2::ioasic_w(uint32_t off, uint32_t data)
 		ioasic_update_irq();
 		break;
 	case IOASIC_SOUNDCTL:
-		if (m_dcs) m_dcs->reset_w(newreg & 1);
+		if (m_dcs_ring) dcs_post(1, int(newreg & 1)); else if (m_dcs) m_dcs->reset_w(newreg & 1);
 		ioasic_update_irq();   // (fifo_reset_w: the FIFO is empty either way)
 		break;
-	case IOASIC_SOUNDOUT: if (m_dcs) m_dcs->data_w(uint16_t(newreg)); break;
-	case IOASIC_SOUNDIN: if (m_dcs) m_dcs->ack_w(); break;
+	case IOASIC_SOUNDOUT: if (m_dcs_ring) dcs_post(2, int(newreg & 0xffff)); else if (m_dcs) m_dcs->data_w(uint16_t(newreg)); break;
+	case IOASIC_SOUNDIN: if (m_dcs_ring) dcs_post(3, 0); else if (m_dcs) m_dcs->ack_w(); break;
 	case IOASIC_PICOUT: pic_write(uint8_t(newreg)); break;
 	case IOASIC_INTCTL: ioasic_update_irq(); break;
 	default: break;

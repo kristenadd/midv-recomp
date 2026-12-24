@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -15,6 +16,7 @@
 
 #include "../cpu/tms320c3x/tms320c3x.h"
 #include "../emu/mame_sched.h"
+#include "../emu/ring_worker.h"
 #include "../emu/mame_screen.h"
 #include "vunit_comm.h"
 #include <array>
@@ -63,6 +65,18 @@ public:
 
 	ZeusInputs inputs;
 	ZeusOutputs outputs;
+	// Four cores' worth of work (the Arcade1Up cabinet; set before load_roms): the sound board and the Zeus 2's drawing
+	// each on a thread of its own, the main CPU on the caller's. The main CPU waits for the sound board only where it reads
+	// it, and gets what the board has at that time of the machine's: runs repeat. The picture (frame_rgb, the GPU sink's
+	// calls and on_picture) is made on the drawing's thread, a frame behind at most: frame_sync() before looking at it.
+	// The game's waits - for the vertical blank, and the sort of its object list, repeated until the picture's time is
+	// up - are skipped. on_audio is called on the sound's thread.
+	bool threads = false;
+	int zeus_core = -1, dcs_core = -1;   // the cores they are pinned to, -1 any
+	std::function<void()> on_picture;    // (threads) a picture is complete, on the drawing's thread
+	void frame_sync();
+	double dcs_waited() const { return m_dcs_ring ? m_dcs_ring->waited : 0.0; }   // (seconds the main CPU has waited for the sound)
+	uint64_t waits_skipped = 0, wait_cycles_skipped = 0, sort_cycles_skipped = 0;
 	bool fixed_clock = false;   // the clocks read a fixed date (runs repeat)
 	// A correction of the game's program (on unless switched off before reset()): the blink of the item chosen on a menu
 	// screen (MANUAL / AUTO on the transmission screen: 8 times two palettes, 6 pictures each) ends when its object no
@@ -157,6 +171,25 @@ private:
 	uint32_t bus_read(offs_t a);
 	void bus_write(offs_t a, uint32_t d);
 	void map_bank();
+	struct DcsItem { msched::attotime at; int kind = 0, data = 0; };   // 0 only the time, 1 the reset line, 2 a word, 3 the acknowledge
+	std::unique_ptr<msched::scheduler> m_dcs_sched;                     // (threads) the sound board's own time
+	std::unique_ptr<RingWorker<DcsItem>> m_dcs_ring;
+	msched::timer *m_dcs_stop = nullptr;
+	DcsItem m_dcs_item;
+	bool m_dcs_stopped = false;
+	uint32_t m_dcs_mark = 0;
+	msched::attotime m_dcs_told;                                        // (the main CPU's) the time last sent
+	void dcs_run(const DcsItem &it);
+	void dcs_post(int kind, int data) { m_dcs_told = now(); m_dcs_ring->push({m_dcs_told, kind, data}); m_dcs_ring->flush(); }
+	void dcs_catch_up() { dcs_post(0, 0); m_dcs_ring->sync(); }
+	uint32_t m_wait_at = ~0u, m_wait_word = 0;                          // the main loop's wait for the vertical blank
+	void find_wait();
+	bool wait_hook();
+	uint32_t m_sort_at = ~0u, m_sort_head = 0;                          // the object list's sort, which goes on until the picture's time is up
+	bool m_sort_done = false;                                           // (the pass before this one found nothing to do either)
+	int m_sort_icount = 0;
+	msched::attotime m_sort_slice;
+	bool sort_hook();
 	msched::attotime now() const { return m_sched->time(); }
 
 	// the TMS320C32's peripheral registers (MAME's tms320c32_control_r / _w)
@@ -287,18 +320,31 @@ private:
 	std::vector<uint32_t> m_fx_env_at;   // the stores into the environment word
 	bool m_fx_ready = false;
 	static constexpr int kFxHook = 7, kFxStores = 32;   // hook slots 7 (the maker), 8 (the setup), 9 on (the stores)
-	bool fx_hook();
-	// The ring of commands for the Zeus (2.4: 2000h words, its next free word at $046E, the next to send at $046D): the
-	// object loop writes, an interrupt (B66D) sends up to 77h words a time while the Zeus takes them. The game never looks
-	// whether the ring is full - its own pictures need up to about 7,700 words. With more drawn (draw distance, full
-	// detail, wide picture: 22,000) the loop wrote over words not yet sent and the Zeus read the rest out of step (a
-	// palette taken for a microcode, the models' words for commands, the program lost). A hook at the loop's head (2.4:
-	// 6858, before each object) sends the words written so far, as the interrupt would, once more than half the ring
-	// waits. Only with one of those settings on.
-	uint32_t m_ring_at = ~0u, m_ring_w = 0, m_ring_r = 0;
-	static constexpr int kRingHook = kFxHook + 2 + kFxStores;   // hook slot 41
-	void find_ring();
-	bool ring_hook();
+	bool fx_hook();
+
+	// The ring of commands for the Zeus (2.4: 2000h words, its next free word at $046E, the next to send at $046D): the
+
+	// object loop writes, an interrupt (B66D) sends up to 77h words a time while the Zeus takes them. The game never looks
+
+	// whether the ring is full - its own pictures need up to about 7,700 words. With more drawn (draw distance, full
+
+	// detail, wide picture: 22,000) the loop wrote over words not yet sent and the Zeus read the rest out of step (a
+
+	// palette taken for a microcode, the models' words for commands, the program lost). A hook at the loop's head (2.4:
+
+	// 6858, before each object) sends the words written so far, as the interrupt would, once more than half the ring
+
+	// waits. Only with one of those settings on.
+
+	uint32_t m_ring_at = ~0u, m_ring_w = 0, m_ring_r = 0;
+
+	static constexpr int kRingHook = kFxHook + 2 + kFxStores;   // hook slot 41
+	static constexpr int kWaitHook = kRingHook + 1;   // (and the sort's, the next)
+
+	void find_ring();
+
+	bool ring_hook();
+
 	uint32_t m_dd_ahead_game = 0, m_dd_ahead_written = ~0u, m_dd_far_game = 0, m_dd_far_written = ~0u, m_dd_near_game = 0, m_dd_near_written = ~0u;
 	// the fade at the draw distance (distance_fade): the hook after an object is brought in, the four lists the game draws
 	// (their heads), the objects in them, and those being faded in (their model, the upper half of their word 10h before,
@@ -330,7 +376,7 @@ private:
 	// I/O ASIC
 	uint32_t m_io_reg[16] = {};
 	bool m_io_shuffle_active = false;
-	uint16_t m_io_sound_irq = 0x0080;
+	std::atomic<uint16_t> m_io_sound_irq{0x0080};
 	bool m_io_irq = false;
 	// its PIC (midway_serial_pic2_device and its base)
 	uint8_t m_pic_data[16] = {};

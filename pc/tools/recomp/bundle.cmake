@@ -46,7 +46,7 @@ if(COMPILER)
   file(MAKE_DIRECTORY "${DST}/compiler")
   file(COPY_FILE "${HEADLESS}" "${DST}/compiler/cruisn_recompile.exe" ONLY_IF_DIFFERENT)
   foreach(f compat/emu_compat.h compat/cruisn_rc_host.h compat/cruisn_rc_module.cpp
-            cpu/tms320c3x/tms320c3x.h cpu/tms320c3x/tms320c3x.cpp cpu/tms320c3x/320c3x_ops.ipp cpu/tms320c3x/c3x_recomp_registry.h
+            cpu/tms320c3x/tms320c3x.h cpu/tms320c3x/tms320c3x.cpp cpu/tms320c3x/320c3x_ops.ipp cpu/tms320c3x/c3x_fastfp.h cpu/tms320c3x/c3x_recomp_registry.h
             cpu/adsp2100/adsp2100.h cpu/adsp2100/adsp2100.cpp cpu/adsp2100/2100ops.hxx cpu/adsp2100/adsp2100_jit.hxx cpu/adsp2100/adsp_recomp_registry.h
             cpu/mips3/mips3.h cpu/mips3/mips3_ops.h cpu/mips3/mips3_recomp_registry.h cpu/mips3/mips3_rc_bridge.h emu/mame_sched.h)
     get_filename_component(d "${DST}/compiler/src/${f}" DIRECTORY)

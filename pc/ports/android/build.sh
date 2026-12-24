@@ -3,7 +3,7 @@
 # the Arcade1Up cabinet's Cortex-A53s), with the Android SDK's command-line tools (no Gradle). One game an APK: the
 # cabinet has little room (installing needs about twice an APK's size), and Grid Start shows each as a tile of its own.
 #
-#   pc/ports/android/build.sh [ROM folder] [usa|world|offroad ...]
+#   pc/ports/android/build.sh [ROM folder] [usa|world|offroad|exotica ...]
 #
 # ROM folder: the one with crusnusa.zip and crusnwld.zip (MAME's sets); roms/ in the repository's main folder by default.
 # Needs: the Android SDK (ANDROID_HOME, or ~/Library/Android/sdk) with an NDK, build-tools and a platform; a JDK
@@ -23,7 +23,7 @@ pc=$(cd "$(dirname "$0")/../.." && pwd)
 port=$pc/ports/android
 roms=${1:-$pc/../roms}
 shift || true
-games=${*:-usa world offroad}
+games=${*:-usa world offroad exotica}
 sdk=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 ndk=${ANDROID_NDK:-$(ls -d "$sdk"/ndk/* | sort -V | tail -1)}
 build_tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -1)
@@ -33,11 +33,11 @@ java_home=${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null || dirname "$(dirnam
 host=$pc/build-host
 out=$pc/build-android
 cflags="-mcpu=cortex-a53"
-for z in crusnusa crusnwld offroadc; do [ -f "$roms/$z.zip" ] || echo "(no $roms/$z.zip: its game's APK cannot be made)"; done
+for z in crusnusa crusnwld offroadc crusnexo; do [ -f "$roms/$z.zip" ] || echo "(no $roms/$z.zip: its game's APK cannot be made)"; done
 
 # 1. the recompiler, for this machine
 cmake -S "$pc" -B "$host" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
-cmake --build "$host" --target cruisn_headless cruisn_mkmodule
+cmake --build "$host" --target cruisn_headless exotica_headless cruisn_mkmodule
 
 # 2. the game's library, for the cabinet
 cmake -S "$pc" -B "$out" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
@@ -57,10 +57,12 @@ if [ ! -f "$keystore" ]; then
 fi
 
 for game in $games; do
+	generator=cruisn_headless
 	case $game in
 		usa) ver=4.5; zip=crusnusa; label="Cruis'n USA"; apk=CruisnUSA ;;
 		world) ver=world-2.5; zip=crusnwld; label="Cruis'n World"; apk=CruisnWorld ;;
 		offroad) ver=offroad-1.63; zip=offroadc; label="Off Road Challenge"; apk=OffRoadChallenge ;;
+		exotica) ver=exotica-2.4; zip=crusnexo; label="Cruis'n Exotica"; apk=CruisnExotica; generator=exotica_headless ;;
 		*) echo "unknown game $game"; exit 1 ;;
 	esac
 	stage=$out/apk-$game
@@ -79,14 +81,25 @@ for game in $games; do
 	else
 		echo "$game: no profile (ports/android/profile.sh makes one on the cabinet; Off Road Challenge needs it for full speed)"
 	fi
-	"$host/bin/cruisn_mkmodule" --generator "$host/bin/cruisn_headless" --compiler "$tc/armv7a-linux-androideabi26-clang++" \
-		--target-flags "$cflags -mthumb -Os -static-libstdc++ -Qunused-arguments -Wl,--build-id=sha1 $pgo_flags" --src "$pc/src" --rom "$(cd "$roms" && pwd)/$zip.zip" --ver "$ver" \
+	# (Exotica: the usual floating point in few instructions, c3x_fastfp.h; the V-Unit games' profiles were made without)
+	fast=; [ "$game" = exotica ] && fast=-DC3X_FAST_FP
+	"$host/bin/cruisn_mkmodule" --generator "$host/bin/$generator" --compiler "$tc/armv7a-linux-androideabi26-clang++" \
+		--target-flags "$cflags -mthumb -Os -static-libstdc++ -Qunused-arguments -Wl,--build-id=sha1 $fast $pgo_flags" --src "$pc/src" --rom "$(cd "$roms" && pwd)/$zip.zip" --ver "$ver" \
 		--out "$module" --work "$out/modules/work-$game"
 	"$tc/llvm-strip" -o "$lib/libmidv_$game.so" "$module"
 	# (the ROM set in the APK only when asked for: the cabinet has little room - otherwise the app reads it from its own
 	#  folder on the memory card, /storage/<card>/Android/data/<package>/files/<zip>.zip)
 	[ -n "${INCLUDE_ROMS:-}" ] && cp "$roms/$zip.zip" "$stage/assets/roms/"
 	echo "$game" > "$stage/assets/game.txt"
+	# (Cruis'n Exotica wants its controls calibrated before anything else: a new board's save, made here once)
+	if [ "$game" = exotica ]; then
+		if [ ! -f "$out/nv-exotica/m48t35" ]; then
+			mkdir -p "$out/nv-exotica"
+			"$host/bin/exotica_headless" "$roms/$zip.zip" --dips fbff --inputs "$port/exotica_calibration.txt" --frames 2400 --every 0 --save-nvram "$out/nv-exotica" >/dev/null
+		fi
+		mkdir -p "$stage/assets/nv"
+		cp "$out"/nv-exotica/* "$stage/assets/nv/"
+	fi
 	# 5. the APK: its own package and name; the libraries stored (mapped from the APK as they are) and aligned to pages,
 	#    the ROM set as an asset
 	sed -e "s/package=\"com.kaddington.midvrecomp\"/package=\"com.kaddington.midvrecomp.$game\"/" -e "s/android:label=\"MidV Recomp\"/android:label=\"$label\"/" \

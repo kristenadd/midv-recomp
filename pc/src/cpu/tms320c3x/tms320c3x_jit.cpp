@@ -84,6 +84,7 @@ void tms320c3x_device::jit_flush()
 	std::memcpy(m_jit_mem, leave, sizeof(leave));
 	m_jit_used = 16;
 	m_jit_entry.assign(kJitSpan, m_jit_mem);
+	m_jit_direct.assign(kJitSpan, JitDirect());
 	// no page counts as a code page; the write pointers the blocks use are the bus' again
 	std::fill(std::begin(m_jit_codepage), std::end(m_jit_codepage), uint8_t(0));
 	m_jit_wpage.assign(std::begin(m_bus->wpage), std::end(m_bus->wpage));

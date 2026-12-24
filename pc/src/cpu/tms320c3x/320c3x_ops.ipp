@@ -78,6 +78,27 @@
 #define C3X_OP
 #endif
 
+// Add, subtract and multiply: in a build with C3X_FAST_FP the usual case goes into the block (c3x_fastfp.h) and the handler
+// below, which does every case, is called for the rest.
+#if defined(C3X_RC_COPY) && defined(C3X_FAST_FP)
+#include "c3x_fastfp.h"
+#define C3X_FP_OP           __attribute__((noinline, cold))
+#define C3X_FP(name)        name##_full
+#define C3X_FP_FAST(name, usual) \
+	C3X_OP void tms320c3x_device::name(tmsreg &dst, tmsreg &src1, tmsreg &src2) \
+	{ \
+		int32_t m; int x; \
+		if (__builtin_expect(!c3x_fastfp::usual(src1.mantissa(), src1.exponent(), src2.mantissa(), src2.exponent(), m, x), 0)) \
+			return name##_full(dst, src1, src2); \
+		dst.set_mantissa(m); \
+		dst.set_exponent(x); \
+		IREG(TMR_ST) = (IREG(TMR_ST) & ~(NFLAG | ZFLAG | VFLAG | UFFLAG)) | ((uint32_t(m) >> 28) & NFLAG) | (uint32_t(x == -128) << 2); \
+	}
+#else
+#define C3X_FP_OP           C3X_OP
+#define C3X_FP(name)        name
+#endif
+
 
 
 //**************************************************************************
@@ -524,6 +545,13 @@ void tms320c3x_device::negf(tmsreg &dst, tmsreg &src)
 
 
 
+#if defined(C3X_RC_COPY) && defined(C3X_FAST_FP)
+C3X_FP_FAST(addf, add<false>)
+C3X_FP_FAST(subf, add<true>)
+C3X_FP_FAST(mpyf, mul)
+#endif
+
+
 // add two floating point values
 #if USE_FP
 C3X_OP void tms320c3x_device::addf(tmsreg &dst, tmsreg &src1, tmsreg &src2)
@@ -532,7 +560,7 @@ C3X_OP void tms320c3x_device::addf(tmsreg &dst, tmsreg &src1, tmsreg &src2)
 	double_to_dsp_with_flags(val, dst);
 }
 #else
-C3X_OP void tms320c3x_device::addf(tmsreg &dst, tmsreg &src1, tmsreg &src2)
+C3X_FP_OP void tms320c3x_device::C3X_FP(addf)(tmsreg &dst, tmsreg &src1, tmsreg &src2)
 {
 	int64_t man;
 	int64_t m1, m2;
@@ -650,7 +678,7 @@ C3X_OP void tms320c3x_device::subf(tmsreg &dst, tmsreg &src1, tmsreg &src2)
 	double_to_dsp_with_flags(val, dst);
 }
 #else
-C3X_OP void tms320c3x_device::subf(tmsreg &dst, tmsreg &src1, tmsreg &src2)
+C3X_FP_OP void tms320c3x_device::C3X_FP(subf)(tmsreg &dst, tmsreg &src1, tmsreg &src2)
 {
 	int64_t man;
 	int64_t m1, m2;
@@ -765,7 +793,7 @@ C3X_OP void tms320c3x_device::mpyf(tmsreg &dst, tmsreg &src1, tmsreg &src2)
 	double_to_dsp_with_flags(val, dst);
 }
 #else
-C3X_OP void tms320c3x_device::mpyf(tmsreg &dst, tmsreg &src1, tmsreg &src2)
+C3X_FP_OP void tms320c3x_device::C3X_FP(mpyf)(tmsreg &dst, tmsreg &src1, tmsreg &src2)
 {
 	// reset over/underflow conditions
 	CLR_NZVUF();

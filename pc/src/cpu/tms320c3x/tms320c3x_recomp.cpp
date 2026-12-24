@@ -1026,14 +1026,13 @@ bool tms320c3x_device::recomp_write(const char *path, const char *name, int part
 		}
 		std::snprintf(line, sizeof(line),
 			"\t// may the next step be the block at `at` (n instructions, this file's block li)? What the translator's linked entry\n"
-			"\t// tests (jit_compile): time for all of it, no repeat block that ends inside it, no hook, it is the block the table\n"
-			"\t// holds there and memory is unchanged since it was last compared\n"
+			"\t// tests (jit_compile): time for all of it, no repeat block that ends inside it, no hook, and memory is unchanged\n"
+			"\t// since it was last compared (whichever block the table holds there: this one is what memory says, too)\n"
 			"\tstatic CRUISN_FORCEINLINE bool go(D *c, uint32_t at, int n, uint32_t rep_span, size_t li)\n\t{\n"
 			"\t\tif (c->m_icount < n || c->m_is_lopower || c->hook_filter[at & D::kHookMask]) return false;\n"
 			"\t\tif ((c->m_r[21].i32[0] & 0x100) && uint32_t(c->m_r[26].i32[0] - at) < rep_span) return false;\n"
-			"\t\tconst uint32_t *t = c->m_jit_ipage[0][at >> D::PAGE_SHIFT];\n"
 			"\t\tconst uint32_t *st = kState%08X + 2 * li;\n"
-			"\t\treturn t && st[0] && t[at & (D::PAGE_WORDS - 1)] == st[0] && st[1] && st[1] == c->m_jit_pagegen[at >> D::PAGE_SHIFT];\n\t}\n",
+			"\t\treturn st[1] && st[1] == c->m_jit_pagegen[at >> D::PAGE_SHIFT];\n\t}\n",
 			tag);
 		o += line;
 		std::vector<std::vector<uint8_t>> var(hi - lo);

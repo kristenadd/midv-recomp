@@ -51,6 +51,39 @@
 #pragma comment(lib, "winmm.lib")
 #endif
 
+#ifdef __ANDROID__
+#include <EGL/egl.h>
+#include <GLES3/gl32.h>
+#include "video/zeus2_gles.h"
+// GLES=1 (Android, with THREADS): the pictures drawn by the GPU (video/zeus2_gles.h), without a window; --every saves its
+// pictures. GLESTIME=1: every picture waited for, and its time printed at the end.
+struct GlesRun
+{
+	Zeus2Gles gl;
+	EGLDisplay dpy = EGL_NO_DISPLAY;
+	std::string save;          // (set while the drawing's thread rests)
+	double gpu_ms = 0; int timed = 0;
+	const bool timing = std::getenv("GLESTIME") != nullptr;
+	void picture(MidZeus2 &m)
+	{
+		if (dpy == EGL_NO_DISPLAY)
+		{
+			dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+			eglInitialize(dpy, nullptr, nullptr);
+			const EGLint ca[] = {EGL_RENDERABLE_TYPE, 0x40, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
+			EGLConfig cfg = nullptr; EGLint n = 0;
+			eglChooseConfig(dpy, ca, &cfg, 1, &n);
+			const EGLint xa[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE}, pa[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+			EGLSurface s = eglCreatePbufferSurface(dpy, cfg, pa);
+			if (!eglMakeCurrent(dpy, s, s, eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xa))) std::fprintf(stderr, "no OpenGL ES context (%x)\n", eglGetError());
+		}
+		const auto t0 = std::chrono::steady_clock::now();
+		gl.frame_end(m.zeus(), m.frame_rgb(), MidZeus2::FRAME_STRIDE, m.screen_w(), m.screen_h());
+		if (timing) { glFinish(); gpu_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3; timed++; } else glFlush();
+	}
+};
+#endif
+
 static bool save_png(const MidZeus2 &m, const std::string &path)
 {
 	// (the picture to show: MAME's, or with SCALE / WIDE the display buffer's)
@@ -149,6 +182,8 @@ int main(int argc, char **argv)
 	if (std::getenv("NOLIGHT")) m.zeus().m_vertex_light = false;
 	if (std::getenv("WIDE") && !std::getenv("NOWCULL")) m.set_wide_cull(std::atoi(std::getenv("WIDE")));   // (NOWCULL=1: the game's own screen test)   // the quads unlit, as MAME draws them   // the game's program as it is (MidZeus2::fix_menu_blink), as MAME runs it
 	std::string err;
+	// THREADS=1 (or <zeus core>,<sound core>): the sound board and the Zeus on threads (MidZeus2::threads), as on the cabinet
+	if (const char *t = std::getenv("THREADS")) { m.threads = std::atoi(t) != 0; std::sscanf(t, "%d,%d", &m.zeus_core, &m.dcs_core); if (!std::strchr(t, ',')) m.zeus_core = -1; }
 	if (!m.load_roms(zip, version, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
 	// (the cruisn_headless switches: JIT=1 the main CPU translated, DCSJIT=0 the sound CPU interpreted)
 	if (const char *e = std::getenv("JIT")) m.cpu_debug().jit_enabled = std::atoi(e) != 0;
@@ -207,6 +242,35 @@ int main(int argc, char **argv)
 	// with a run that draws. The pictures saved are then the clears and the host's writes only.
 	const int raster_off = std::getenv("RASTER_OFF") ? std::atoi(std::getenv("RASTER_OFF")) : 0;
 	if (raster_off > 0 && !std::getenv("EXPORT")) { zgpu.attach(nullptr); m.set_gpu(&zgpu); }
+	// AUDIOLOG=<file>: the sound, 16-bit stereo as the board gives it (two runs compared: with and without THREADS)
+	static FILE *audio_log = std::getenv("AUDIOLOG") ? std::fopen(std::getenv("AUDIOLOG"), "wb") : nullptr;
+	if (audio_log) m.on_audio = [](const int16_t *b, int n, double) { std::fwrite(b, 4, size_t(n), audio_log); };
+#ifdef __ANDROID__
+	static GlesRun gles;
+	static int gles_save = 0;
+	if (std::getenv("GLES") && m.threads)
+	{
+		gles.gl.set_scale(std::max(1, std::atoi(std::getenv("GLES"))));
+		if (std::getenv("GLESBEHIND")) gles.gl.set_behind(std::atoi(std::getenv("GLESBEHIND")));
+		m.set_gpu(&gles.gl);
+		m.on_picture = [&m]() {
+			gles.picture(m);
+			static int n = 0;
+			n++;
+			if (gles_save > 0 && n % gles_save == 0)
+			{
+				std::vector<uint32_t> px; int w = 0, h = 0;
+				if (!gles.gl.read(px, w, h)) return;
+				std::vector<uint8_t> rgba(px.size() * 4);
+				for (size_t i = 0; i < px.size(); i++) { rgba[i * 4] = uint8_t(px[i] >> 16); rgba[i * 4 + 1] = uint8_t(px[i] >> 8); rgba[i * 4 + 2] = uint8_t(px[i]); rgba[i * 4 + 3] = 255; }
+				char name[64]; std::snprintf(name, sizeof(name), "/gles_%05d.png", n);
+				png_write_rgba(gles.save + name, w, h, rgba.data());
+			}
+		};
+		gles.save = out;
+		gles_save = std::getenv("GLESSAVE") ? std::atoi(std::getenv("GLESSAVE")) : 0;
+	}
+#endif
 	struct Poke { uint32_t addr, value; int from, to; uint32_t below = 0, if_addr = 0, if_value = 0; bool has_if = false; };
 	std::vector<Poke> pokes;
 	if (const char *pk = std::getenv("POKE"))
@@ -268,8 +332,19 @@ int main(int argc, char **argv)
 				if (FILE *pfp = std::fopen(pfile, "w")) { sampler.stop_and_report(120, pfp); std::fclose(pfp); }
 		}
 #endif
+		if (raster_off > 0 && f == raster_off) m.frame_sync();
 		if (raster_off > 0 && f >= raster_off) m.zeus().m_draw_pixels = false;
+		const auto tl0 = std::chrono::steady_clock::now();
+		const double tlz = m.zeus().split_waited(), tld = m.dcs_waited();
+		const uint64_t tls = m.wait_cycles_skipped + m.sort_cycles_skipped;
 		m.run_frame();
+		// TIMELOG=<file>: a line a frame - race, ms, of them waiting for the Zeus and for the sound, thousands of cycles run
+		static FILE *time_log = std::getenv("TIMELOG") ? std::fopen(std::getenv("TIMELOG"), "w") : nullptr;
+		static uint64_t idle_was = 0;
+		if (time_log)
+			std::fprintf(time_log, "%d %u %.2f %.2f %.2f %.0f %llu\n", f, unsigned(m.peek(0x78)), std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count() * 1e3,
+			             (m.zeus().split_waited() - tlz) * 1e3, (m.dcs_waited() - tld) * 1e3, (30e6 / 57.13 - double(m.wait_cycles_skipped + m.sort_cycles_skipped - tls)) / 1e3,
+			             (unsigned long long)(m.dcs()->cpu_debug().wait_skipped - idle_was)), idle_was = m.dcs()->cpu_debug().wait_skipped;
 		if (pace) { const double due = double(f) / 57.13; while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < due) std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
 		zgpu.texrepl.frame_end();
 		if (m.cpu_debug().recomp_stopped || m.dcs()->cpu_debug().recomp_stopped)
@@ -348,6 +423,7 @@ int main(int argc, char **argv)
 			static FILE *fp = std::fopen(fl, "w");
 			if (fp)
 			{
+				m.frame_sync();
 				uint64_t h = 1469598103934665603ull;
 				const int w = m.display_w(), hh = m.display_h();
 				for (int y = 0; y < hh; y++)
@@ -363,14 +439,25 @@ int main(int argc, char **argv)
 		{
 			char name[64];
 			std::snprintf(name, sizeof(name), "/frame_%05d.png", f);
+			m.frame_sync();
 			save_png(m, out + name);
 			std::printf("frame %d (%dx%d, %.2f Hz, %.2f s emulated)\n", f, m.screen_w(), m.screen_h(), m.refresh_hz(), m.emu_seconds());
 			std::fflush(stdout);
 		}
 	}
+	m.frame_sync();
 	const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	if (std::getenv("EXPORT")) { zgpu.texrepl.frame_end(true); std::printf("export: %d pictures written\n", zgpu.texrepl.written()); }
 	std::printf("%d frames, %.2f s emulated in %.2f s (%.2fx)\n", frames, m.emu_seconds(), secs, m.emu_seconds() / secs);
+	if (m.threads) std::printf("waits skipped: %llu, %.1f Mcycles and %.1f of the sort, of %.1f; the Zeus %s\n", (unsigned long long)m.waits_skipped, double(m.wait_cycles_skipped) / 1e6, double(m.sort_cycles_skipped) / 1e6, m.emu_seconds() * 30, m.zeus().split_in_step() ? "in step" : "OUT OF STEP");
+#ifdef __ANDROID__
+	if (std::getenv("GLES"))
+	{
+		const auto &g = gles.gl.stats; const double n = double(std::max<uint64_t>(g.pictures, 1));
+		std::printf("GLES: %llu pictures; each %.0f polygons, %.0f corners, %.1f draws, %.1f palettes, %.1f rows of waveram; %.2f ms with the GPU waited for\n", (unsigned long long)g.pictures,
+		            g.polygons / n, g.verts / n, g.draws / n, g.palettes / n, g.wave_rows / n, gles.timed ? gles.gpu_ms / gles.timed : 0.0);
+	}
+#endif
 	if (std::getenv("DD"))
 		std::printf("draw distance %d %%: sections ahead %d (the game's %d), pool free %d (fewest in a race %d), pool larger by %d, loading held %llu pictures (at the list's end %llu); objects past the 1/z table %llu, past the original far limit %llu, deepest %d; faded in %llu; track effects not made %llu; ring sent early %llu\n",
 		            m.draw_distance, m.dd_state.ahead, m.dd_state.game_ahead, m.dd_state.free, m.dd_state.free_min, m.dd_state.pool_extra, (unsigned long long)m.dd_state.held, (unsigned long long)m.dd_state.at_end, (unsigned long long)m.dd_state.past_table, (unsigned long long)m.dd_state.past_far, m.dd_state.depth_max, (unsigned long long)m.dd_state.faded, (unsigned long long)m.dd_state.fx_skipped, (unsigned long long)m.dd_state.ring_sent);

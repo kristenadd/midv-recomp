@@ -15,6 +15,7 @@
 #include "../cpu/tms320c3x/tms320c3x.h"
 #include "zeus2_compat.h"
 #include "zeus2_host.h"
+#include "../emu/ring_worker.h"
 
 #include <functional>
 #include <memory>
@@ -164,6 +165,23 @@ public:
 	std::function<void(int)> m_vsync;
 	std::function<void(int)> m_irq;
 
+	// The device in two halves (MidZeus2::threads; Cruis'n Exotica only): the registers that time the screen and the
+	// interrupts stay with the caller, everything else - waveram, models, polygons, the frame buffer, m_gpu's calls -
+	// runs on a thread of its own from a ring of the register writes, in their order. A read of a register that the
+	// drawing changes waits for that thread. split_sync() before anything else of the device is looked at.
+	void split_start(int core);
+	void split_stop() { m_ring.reset(); }
+	void split_sync() { if (m_ring) m_ring->sync(); }
+	double split_waited() const { return m_ring ? m_ring->waited : 0.0; }   // (seconds the caller has waited for that thread)
+	bool split() const { return m_ring != nullptr; }
+	void split_rows(int y0, int y1, int x0, int x1) { m_ring->push({kOpRows | uint32_t(x0) << 8 | uint32_t(x1) << 18, uint32_t(y0) | uint32_t(y1) << 16}); }
+	void split_hud(bool on) { m_ring->push({kOpHud, on}); }
+	void split_frame_end();                                  // (returns once the thread has begun this picture: it is a picture behind at most)
+	bool set_up() const { return (m_front[0x10] & 0x20) != 0; }
+	bool split_in_step() const { return m_front_left == 0 ? zeus_fifo_words == 0 : zeus_fifo_words != 0; }   // (tests, after split_sync)
+	std::function<void(int y0, int y1, int x0, int x1)> on_rows;   // (the thread) rows of the picture to take from the frame buffer
+	std::function<void()> on_frame_end;                            // (the thread) the picture is complete
+
 	void set_float_mode(int mode) { m_atlantis = mode; }
 	int m_atlantis; // Used to switch to using IEEE754 floating point format for atlantis
 
@@ -265,6 +283,26 @@ private:
 	*  Member variables
 	*************************************/
 	uint8_t log_fifo;
+
+	struct RingItem { uint32_t op, data; };                 // op: a register (below 80h) and its data, or one of these
+	enum : uint32_t { kOpVblank = 0x80, kOpHud = 0x81, kOpFrame = 0x82, kOpRows = 0x83 };
+	std::unique_ptr<RingWorker<RingItem>> m_ring;
+	uint32_t m_front[0x80] = {};                            // (the caller's half) the registers as written
+	int m_front_scale = 0;                                  // ... and m_yScale
+	uint32_t m_front_cmd = 0, m_front_left = 0;             // ... the FIFO command being written, the words it still lacks
+	uint32_t m_frame_mark = 0;
+	bool m_int_armed = false;
+	attotime m_int_at;
+	msched::exec_device *m_int_exec = nullptr;   // (or, the usual case: the CPU that wrote the last word and its cycle count then)
+	uint64_t m_int_cycles = 0;
+	void split_run(const RingItem &it);
+	void front_write(offs_t offset, uint32_t data);
+	void front_register(uint32_t offset, uint32_t data);
+	void arm_int();
+	void configure_screen(const uint32_t *regs, int scale);
+	void picture_vblank();
+	const uint32_t *timing_regs() const { return m_ring ? m_front : m_zeusbase; }
+	int timing_scale() const { return m_ring ? m_front_scale : m_yScale; }
 
 	uint32_t zeus_fifo[20];
 	uint8_t zeus_fifo_words;

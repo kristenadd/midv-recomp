@@ -426,6 +426,12 @@ void adsp21xx_device::jump_taken(uint32_t op)
 				const uint32_t w = m_bus->ppage[a >> 8] ? m_bus->ppage[a >> 8][a & 0xff] : 0xffffff;
 				const uint32_t top = (w >> 16) & 0xff;
 				pure = (top == 0x0d && ((w >> 8) & 0xff) <= 0x02) || (top >= 0x20 && top <= 0x27 && (w & 0xf) != 14);
+				// (Cruis'n Exotica's DCS2 program also loads a constant and reads a word of data memory in its loop - host memory, nothing else
+				//  happens with a read, and only this program writes it - and has a call for when that word is not 0: not
+				//  taken, or the pass would not have been as long as the loop)
+				if (!pure && top >= 0x40 && top <= 0x4f) pure = true;   // (a data register = a constant)
+				else if (!pure && top >= 0x80 && top <= 0x83) pure = m_bus->drpage[(w >> 12) & 0x3f] != nullptr;
+				else if (!pure && top >= 0x1c && top <= 0x1f) pure = (w & 0xf) < 14;
 			}
 			if (pure) { m_spin_from = m_ppc; m_spin_to = m_pc; m_spin_icount = m_icount; m_spin_core = m_core; m_spin_astat = m_astat; }
 			else m_spin_from = ~0u;
