@@ -241,6 +241,8 @@ adb shell am start -n com.kaddington.midvrecomp.usa/com.kaddington.midvrecomp.Mi
 On the cabinet the game reads the wheel, the pedals (their travel learned) and the buttons itself: START, LIVE a coin,
 VIEW the next view, the shifter the gears (pulled down shifts up, as a sequential shifter's); START + LIVE held quits,
 VIEW + LIVE held is the TEST switch. In Off Road Challenge START is also the nitro, as on its own cabinet.
+The cabinet also sends its controls as key presses, all or nothing, from its devices `umidokey2` (wheel, pedals) and
+`robot` (buttons): the first is ignored entirely, the second but for the volume and BACK.
 
 A launcher can give the operator's settings as extras: `free_play` (0, 1), `attract_sound` (0, 1), `difficulty` (0-9,
 Off Road Challenge 0-10) and `volume` (the game's own, 0-100 percent; a new save starts at 90), e.g.

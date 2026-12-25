@@ -39,6 +39,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -565,14 +566,49 @@ int pedal(int raw, int &floor)
 bool g_keys[AKEYCODE_PROFILE_SWITCH + 1];
 float g_stick_x = 0, g_trig_gas = 0, g_trig_brake = 0;
 
+// The cabinet sends its controls a second time, as key presses, from two devices of its own. umidokey2: the wheel as
+// left/right, the gas as A, the brake as B, all or nothing (here: full gas over the pedal's true travel). robot: the
+// buttons, the lever as up/down (here: gas and brake), LIVE as L1 (here: a gear down). The true controls are read from
+// /dev/umidokey3 and /dev/umidokey, so umidokey2 is ignored entirely, robot but for the volume and BACK.
+enum class Device { OTHER, UMIDOKEY2, ROBOT };
+
+Device input_device(int32_t id)
+{
+	static std::map<int32_t, Device> known;   // (an id is not given twice; the input comes on one thread)
+	if (auto it = known.find(id); it != known.end()) return it->second;
+	std::string name;
+	JNIEnv *env = nullptr;
+	JavaVM *vm = g_app->activity->vm;
+	if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return Device::OTHER;
+	jclass cls = env->FindClass("android/view/InputDevice");
+	jmethodID get = cls ? env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;") : nullptr;
+	jmethodID get_name = get ? env->GetMethodID(cls, "getName", "()Ljava/lang/String;") : nullptr;
+	jobject dev = get_name ? env->CallStaticObjectMethod(cls, get, jint(id)) : nullptr;
+	if (dev && !env->ExceptionCheck())
+		if (auto value = static_cast<jstring>(env->CallObjectMethod(dev, get_name)))
+		{
+			const char *c = env->GetStringUTFChars(value, nullptr);
+			name = c;
+			env->ReleaseStringUTFChars(value, c);
+		}
+	if (env->ExceptionCheck()) env->ExceptionClear();
+	vm->DetachCurrentThread();   // (the local references go with it)
+	const Device d = name == "umidokey2" ? Device::UMIDOKEY2 : name == "robot" ? Device::ROBOT : Device::OTHER;
+	LOG("input device %d: %s%s", id, name.c_str(), d == Device::UMIDOKEY2 ? " (ignored)" : d == Device::ROBOT && g_cabinet ? " (its buttons ignored)" : "");
+	return known[id] = d;
+}
+
 int32_t on_input(android_app *, AInputEvent *e)
 {
+	const Device device = input_device(AInputEvent_getDeviceId(e));
+	if (device == Device::UMIDOKEY2) return 1;   // (taken: Android would make a BACK of a B nobody wants)
 	if (AInputEvent_getType(e) == AINPUT_EVENT_TYPE_KEY)
 	{
 		const int32_t code = AKeyEvent_getKeyCode(e);
 		const bool down = AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN;
 		if (code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN || code == AKEYCODE_VOLUME_MUTE) return 0;
 		if (code == AKEYCODE_BACK && !down) g_quit.store(true);
+		if (device == Device::ROBOT && g_cabinet) return 1;
 		if (code >= 0 && code < int32_t(sizeof g_keys)) g_keys[code] = down;
 		return 1;
 	}
