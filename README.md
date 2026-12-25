@@ -239,12 +239,16 @@ adb shell am start -n com.kaddington.midvrecomp.usa/com.kaddington.midvrecomp.Mi
 ```
 
 On the cabinet the game reads the wheel, the pedals (their travel learned) and the buttons itself: START, LIVE a coin,
-VIEW the next view, the shifter the gears; START + LIVE held quits, VIEW + LIVE held is the TEST switch. In Off Road
-Challenge START is also the nitro, as on its own cabinet.
+VIEW the next view, the shifter the gears (pulled down shifts up, as a sequential shifter's); START + LIVE held quits,
+VIEW + LIVE held is the TEST switch. In Off Road Challenge START is also the nitro, as on its own cabinet.
 
-A launcher can give the operator's settings as extras: `free_play` (0, 1), `attract_sound` (0, 1) and `difficulty` (0-9,
-Off Road Challenge 0-10), e.g. `--es difficulty 7`. They are written to the game's CMOS at each start; without them its
-service menu decides. The power-up is not shown, and its long tests (the ROMs' checksums, the texture RAM) are left out:
+A launcher can give the operator's settings as extras: `free_play` (0, 1), `attract_sound` (0, 1), `difficulty` (0-9,
+Off Road Challenge 0-10) and `volume` (the game's own, 0-100 percent; a new save starts at 90), e.g.
+`--es difficulty 7`. They are written to the game's CMOS at each start; without them its service menu decides. With
+`attract_sound` on, Cruis'n USA and World play their attract music at every demo drive here; the original USA plays it at
+the first of every four, the original World at one in 20 at best (`attract_sound_always`, rom_patches.cpp).
+
+The power-up is not shown, and its long tests (the ROMs' checksums, the texture RAM) are left out:
 2 to 5 seconds to the attract mode instead of 7 to 9 (the V-Unit games; Cruis'n Exotica above).
 
 The profile (`profile.sh`) lays each game's recompiled program out with its hot code together: the A53's 32 KB

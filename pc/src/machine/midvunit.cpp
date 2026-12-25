@@ -356,6 +356,7 @@ std::vector<std::pair<uint32_t, uint32_t>> MidVUnit::patch_sites() const
 	{ RomPatchOptions o = rom_patches; o.smooth_frames = !o.smooth_frames; variants.push_back(o); }
 	{ RomPatchOptions o = rom_patches; o.cruise_leg_rate = !o.cruise_leg_rate; variants.push_back(o); }
 	{ RomPatchOptions o = rom_patches; o.world_garage_timeout = !o.world_garage_timeout; variants.push_back(o); }
+	{ RomPatchOptions o = rom_patches; o.attract_sound_always = !o.attract_sound_always; variants.push_back(o); }
 	for (const RomPatchOptions &o : variants)
 	{
 		const std::vector<uint32_t> v = patched(o);
@@ -421,6 +422,7 @@ std::vector<std::vector<uint32_t>> MidVUnit::patch_images() const
 				{ RomPatchOptions t = o; t.smooth_frames = !t.smooth_frames; add(t); }
 				{ RomPatchOptions t = o; t.cruise_leg_rate = !t.cruise_leg_rate; add(t); }
 				{ RomPatchOptions t = o; t.world_garage_timeout = !t.world_garage_timeout; add(t); }
+				{ RomPatchOptions t = o; t.attract_sound_always = !t.attract_sound_always; add(t); }
 				{ RomPatchOptions t = o; t.rubberband_pct = t.rubberband_pct == 100 ? 150 : 100; add(t); }
 				{ RomPatchOptions t = o; t.depth_points = !t.depth_points; add(t); }
 			}

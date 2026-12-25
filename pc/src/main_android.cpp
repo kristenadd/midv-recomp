@@ -12,7 +12,7 @@
 // set comes with it (assets/roms) and is copied to the app's folder on the first start; the saves (NVRAM, the pedals'
 // travel) are kept there too.
 //
-// The launch extras free_play (0 | 1), attract_sound (0 | 1) and difficulty (0-9, Off Road Challenge 0-10) are the operator's settings of those
+// The launch extras free_play (0 | 1), attract_sound (0 | 1), difficulty (0-9, Off Road Challenge 0-10) and volume (percent) are the operator's settings of those
 // names, written to the game's CMOS (a launcher's options; without them the game's service menu decides).
 //
 // Controls on the cabinet (/dev/umidokey3, /dev/umidokey: an app whose targetSdk is 25 may read them): the wheel, gas,
@@ -507,7 +507,7 @@ struct Sound
 Sound g_sound;
 
 // ---- the cabinet's controls
-constexpr uint16_t RAW_START = 0x0020, RAW_SHIFT_UP = 0x0040, RAW_VIEW = 0x0080, RAW_LIVE = 0x0200, RAW_SHIFT_DOWN = 0x4000;
+constexpr uint16_t RAW_START = 0x0020, RAW_LEVER_UP = 0x0040, RAW_VIEW = 0x0080, RAW_LIVE = 0x0200, RAW_LEVER_DOWN = 0x4000;
 constexpr int PEDAL_REST = 255, PEDAL_DEAD = 6;
 std::atomic<int> g_raw_wheel{128}, g_raw_gas{PEDAL_REST}, g_raw_brake{PEDAL_REST}, g_raw_buttons{0};
 bool g_cabinet = false;
@@ -622,7 +622,8 @@ void read_events(bool block)
 // is left alone (the service menu may have changed it since).
 struct LaunchSettings
 {
-	int free_play = -1, difficulty = -1, attract_sound = -1;
+	int free_play = -1, difficulty = -1, attract_sound = -1, volume = -1;
+	static constexpr int VOLUME = 90;   // percent: a new save's volume when the launcher gives none
 
 	static int number(const char *name, int max)
 	{
@@ -630,7 +631,7 @@ struct LaunchSettings
 		int v = -1;
 		return std::sscanf(s.c_str(), "%d", &v) == 1 && v >= 0 && v <= max ? v : -1;
 	}
-	void apply(MidVUnit &m, bool world, bool offroad)
+	void apply(MidVUnit &m, bool world, bool offroad, bool new_save = false)
 	{
 		// (Cruis'n World's cells and Off Road Challenge's: launcher.cpp, world_adjustments and offroad_adjustments)
 		auto give = [&](const char *name, int &last, int index, int max)
@@ -644,6 +645,16 @@ struct LaunchSettings
 		give("free_play", free_play, world ? 26 : offroad ? 28 : int(cmos::ADJ_FREE_PLAY), 1);
 		give("difficulty", difficulty, world ? 28 : offroad ? 30 : int(cmos::ADJ_DIFFICULTY), offroad ? 10 : 9);
 		give("attract_sound", attract_sound, world ? 31 : offroad ? 33 : int(cmos::ADJ_ATTRACT_MODE_SOUND), 1);
+		// (the game's own volume, percent of its 0-255; the factory's is 200)
+		int v = number("volume", 100);
+		if (v < 0 && new_save) v = VOLUME;
+		if (v >= 0 && v != volume)
+		{
+			volume = v;
+			const uint32_t level = uint32_t(v * 255 + 50) / 100;
+			if (world || offroad) cmos::set_world(m.nvram(), world ? 9 : 47, level); else cmos::set(m.nvram(), cmos::ADJ_VOLUME, level);
+			LOG("volume: %d (%u of 255)", v, level);
+		}
 	}
 };
 
@@ -666,8 +677,9 @@ struct Controls
 		bool start = (raw & RAW_START) || key(AKEYCODE_BUTTON_START) || key(AKEYCODE_1) || key(AKEYCODE_ENTER);
 		bool coin = (raw & RAW_LIVE) || key(AKEYCODE_BUTTON_SELECT) || key(AKEYCODE_5);
 		const bool view = (raw & RAW_VIEW) || key(AKEYCODE_BUTTON_X) || key(AKEYCODE_Q);
-		const bool up = (raw & RAW_SHIFT_UP) || key(AKEYCODE_BUTTON_R1) || key(AKEYCODE_A);
-		const bool down = (raw & RAW_SHIFT_DOWN) || key(AKEYCODE_BUTTON_L1) || key(AKEYCODE_Z);
+		// (the cabinet's lever is a sequential shifter's: pulled down it shifts up, pushed up it shifts down)
+		const bool up = (raw & RAW_LEVER_DOWN) || key(AKEYCODE_BUTTON_R1) || key(AKEYCODE_A);
+		const bool down = (raw & RAW_LEVER_UP) || key(AKEYCODE_BUTTON_L1) || key(AKEYCODE_Z);
 		bool test = key(AKEYCODE_F2);
 		// START + LIVE held a second: quit; VIEW + LIVE held two: the TEST switch (neither reaches the game meanwhile)
 		if ((raw & RAW_START) && (raw & RAW_LIVE)) { start = coin = false; if (++quit_held > 58) g_quit.store(true); } else quit_held = 0;
@@ -808,6 +820,7 @@ void android_main(android_app *app)
 		m->rom_patches.cruise_leg_rate = !world && !offroad;
 		m->steady_cadence = schedule;
 		m->rom_patches.world_garage_timeout = true;
+		m->rom_patches.attract_sound_always = true;
 		m->rom_patches.skip_chip_tests = true;
 		m->cpu_debug().jit_enabled = true;
 		m->raster_thread = true;
@@ -823,9 +836,10 @@ void android_main(android_app *app)
 		LOG("schedule %d", m->steady_cadence);
 		m->cpu_debug().jit_static = m->cpu_debug().jit_strict = true;
 		if (m->dcs()) m->dcs()->cpu_debug().jit_static = m->dcs()->cpu_debug().jit_strict = true;
-		if (!m->load_nvram(data + "/" + version + ".nv")) m->load_default_nvram();
+		const bool new_save = !m->load_nvram(data + "/" + version + ".nv");
+		if (new_save) m->load_default_nvram();
 		g_resumed.store(false);
-		settings.apply(*m, world, offroad);
+		settings.apply(*m, world, offroad, new_save);
 		m->inputs.dsw = dsw;
 		// the power-up (without its long tests: skip_chip_tests) at full speed, no sound, no picture, until the attract mode draws (main_win.cpp, boot_to_attract)
 		const double t0 = os::seconds();

@@ -479,6 +479,24 @@ void cruise_leg_rate(std::vector<uint32_t> &ram, int &applied, std::string &log)
 
 } // namespace
 
+// The attract mode's music (4.5: 5994..59A1; ATTRDRNE.ASM, INIT_ATTR_LEG). With the operator's setting on the game plays it
+// only at the first of the four demo drives it goes through ("LDI @ATTRWAVE,R0 / BNE NO_MUSIC"). Without the branch: at
+// every one. The setting's own test after it stays.
+void usa_attract_sound(std::vector<uint32_t> &ram, int &applied, std::string &log)
+{
+	const size_t scan = std::min<size_t>(0x20000, ram.size());
+	for (size_t i = 0; i + 13 < scan; ++i)
+		if ((ram[i] & 0xffff0000u) == 0x08200000u && ram[i + 1] == 0x6A06000Cu && ram[i + 3] == 0x1A600004u &&
+		    ram[i + 8] == 0x086A001Eu && ram[i + 12] == 0x086A003Fu)
+		{
+			ram[i + 1] = 0x0C800000u;   // NOP
+			applied++;
+			log += "  attract sound: at every demo drive\n";
+			return;
+		}
+	log += "  attract sound: the test for the first demo drive not found\n";
+}
+
 int apply_rom_patches(std::vector<uint32_t> &ram, const RomPatchOptions &opt, std::string &log)
 {
 	int applied = 0;
@@ -490,6 +508,7 @@ int apply_rom_patches(std::vector<uint32_t> &ram, const RomPatchOptions &opt, st
 	widescreen(ram, opt.wide_margin, applied, log);
 	if (opt.smooth_frames) smooth_frames(ram, applied, log);
 	if (opt.cruise_leg_rate) cruise_leg_rate(ram, applied, log);
+	if (opt.attract_sound_always) usa_attract_sound(ram, applied, log);
 	return applied;
 }
 
@@ -564,6 +583,26 @@ void world_garage_timeout(std::vector<uint32_t> &ram, int &applied, std::string 
 			return;
 		}
 	log += "  World garage: counter not found\n";
+}
+
+// The attract mode's sound (World 2.5: 7D89..7D94, the start of a demo drive). With the operator's setting on the game still
+// draws lots: "LDINE 32h,AR2 / LDIEQ 19h,AR2 / CALL chance / LDI 21h,AR2 / CALLLO sound", 50 or 25 in a thousand - a drive in
+// twenty at best, a quarter of an hour of silence (MAME is as silent). Both chances become 1000: every drive. With the setting
+// off the game does not come here.
+void world_attract_sound(std::vector<uint32_t> &ram, int &applied, std::string &log)
+{
+	const size_t scan = std::min<size_t>(0x20000, ram.size());
+	for (size_t i = 0; i + 4 < scan; ++i)
+		if (ram[i] == 0x536A0032u && ram[i + 1] == 0x52EA0019u && (ram[i + 2] & 0xff000000u) == 0x62000000u &&
+		    ram[i + 3] == 0x086A0021u && (ram[i + 4] & 0xffff0000u) == 0x72010000u)
+		{
+			ram[i] = 0x536A03E8u;
+			ram[i + 1] = 0x52EA03E8u;
+			applied++;
+			log += "  World attract sound: at every demo drive\n";
+			return;
+		}
+	log += "  World attract sound: the chance not found\n";
 }
 
 // Off Road Challenge (found in revision 1.63; a revision without these instructions is left as it is).
@@ -835,6 +874,7 @@ int apply_world_rom_patches(std::vector<uint32_t> &ram, const RomPatchOptions &o
 	world_code_checksum(ram, distance_applied, log);   // (needed by every other patch)
 	world_attract_text_palette(ram, distance_applied, log);   // (a fault of the game itself, always corrected)
 	if (opt.world_garage_timeout) world_garage_timeout(ram, distance_applied, log);
+	if (opt.attract_sound_always) world_attract_sound(ram, distance_applied, log);
 	if (opt.no_lod) { no_lod(ram, 10000, 6, distance_applied, log); world_no_lod(ram, distance_applied, log); }
 	world_draw_distance(ram, opt.draw_distance_pct, distance_applied, log);
 	// (the polygon clipper is USA's, word for word: its two changes apply; the object rejection is done by a hook, see

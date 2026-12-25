@@ -151,7 +151,8 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 	if (!recomp_load_module("libmidv_exotica.so", err)) fail("recompiled program");
 	else if (!m->load_roms(rom, version, err)) fail("ROM");
 
-	int free_play = -1, difficulty = -1, attract_sound = -1;
+	int free_play = -1, difficulty = -1, attract_sound = -1, volume = -1;
+	bool new_save = false;
 	auto settings = [&]() {
 		auto give = [&](const char *name, int &last, int n, int max) {
 			const int v = LaunchSettings::number(name, max);
@@ -164,6 +165,16 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 		give("free_play", free_play, 0x1c, 1);
 		give("difficulty", difficulty, 0x1e, 9);
 		give("attract_sound", attract_sound, 0x21, 1);
+		// (the game's own volume, percent of its 0-30; the factory's is 21)
+		int v = LaunchSettings::number("volume", 100);
+		if (v < 0 && new_save) v = LaunchSettings::VOLUME;
+		if (v >= 0 && v != volume)
+		{
+			volume = v;
+			const uint32_t level = uint32_t(v * 30 + 50) / 100;
+			m->set_adjustment(9, level);
+			LOG("volume: %d (%u of 30)", v, level);
+		}
 	};
 	if (!g_quit.load())
 	{
@@ -177,6 +188,7 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 		if (!m->load_nvram(nv))
 		{
 			// the first start: the save that came with the app (build.sh: a calibrated board), or a calibration here
+			new_save = true;
 			make_dirs(nv);
 			for (const char *f : {"nvram", "m48t35", "ioasic"}) copy_asset((std::string("nv/") + f).c_str(), nv + "/" + f);
 			if (!m->load_nvram(nv))

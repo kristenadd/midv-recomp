@@ -235,6 +235,7 @@ int main(int argc, char **argv)
 	if (getenv("NOSELHOLD")) m.world_hold_track_textures = false;   // the track's textures written over the selection screens' sheet, as loaded
 	if (getenv("ROUTINES")) m.debug_routines = true;
 	if (const char *ao = getenv("AUTOOC")) m.auto_overclock = atoi(ao) != 0;
+	if (getenv("ATTRACTALWAYS")) m.rom_patches.attract_sound_always = true;   // Cruis'n USA and World: the attract sound at every demo drive (Android)
 	if (getenv("SKIPTESTS")) m.rom_patches.skip_chip_tests = true;   // the power-up without its ROM and texture RAM tests (Android)
 	if (getenv("SMOOTH")) m.rom_patches.smooth_frames = true;
 	// NATIVERATE=1: a game frame per vblank in a race (MidVUnit::native_rate). NRFAST=<hex,hex,...>: the wake addresses of
