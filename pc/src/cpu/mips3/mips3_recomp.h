@@ -44,7 +44,10 @@ public:
 	void add_space(uint32_t va, uint32_t size);
 	// from now on every block the interpreter starts is noted (the machine must run without recompiled blocks)
 	void collect();
-	// finds the code in memory and writes it; false when nothing was written. The report goes to stderr.
+	// what an earlier run found, from the file RECOMP_SNAP named when it was written (development): no run is needed then
+	bool load(const char *path);
+	// finds the code in memory and writes it (the environment's RECOMP_LEAN=<features>: with the lean generator,
+	// mips3_recomp_lean.h); false when nothing was written. The report goes to stderr.
 	bool write(const char *path, const char *name, int parts);
 
 private:

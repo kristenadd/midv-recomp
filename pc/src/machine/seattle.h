@@ -16,6 +16,7 @@
 #include <deque>
 
 #include "../emu/mame_sched.h"
+#include "../emu/ring_worker.h"
 #include "vunit_comm.h"
 
 namespace mips { class Mips3; }
@@ -97,6 +98,17 @@ public:
 	FILE *ether_log = nullptr;   // (tests: every frame sent and taken, its time and bytes)
 	// the CMOS's words, for the operator options the game program writes into it before a start (machine/calspeed_options.h)
 	uint32_t *cmos_words() { return m_cmos.data(); }
+
+	// The sound board apart from the main CPU (an experiment, docs/CALSPEED.md; set before load()): 0 off, both on one
+	// scheduler as in MAME; 1 on a scheduler of its own; 2 the same on a thread of its own, kept on sound_core. In 1 and 2 the
+	// board is told what the main CPU did with its times, and runs in steps of kSoundStep behind it. sound_ahead false: the
+	// main CPU waits for it at every access (loading, where it hands over a word at a time); true: it sees the board's
+	// side as it was one step before, and never waits for the step that runs. 1 and 2 give the same game, whatever the
+	// threads' speed; both differ from 0 in when the board's answers arrive.
+	int sound_split = 0, sound_core = -1;
+	void set_sound_ahead(bool on) { m_snd_ahead = on; }
+	void settle();                    // until the threads have done everything handed to them
+	double sound_waited() const { return m_snd_ring ? m_snd_ring->waited : 0.0; }
 
 	mips::Mips3 &cpu() { return *m_cpu; }
 	Dcs2 *dcs() { return m_dcs.get(); }   // the sound board (its ADSP-2115: recompiled as the other games' sound programs)
@@ -235,10 +247,37 @@ private:
 	void ioasic_w(uint32_t off, uint32_t data, uint32_t mask);
 	void ioasic_reset();
 	void ioasic_update_irq();
-	uint16_t ioasic_fifo_status() const;
+	uint16_t ioasic_fifo_status(uint32_t bytes) const;
 	void ioasic_fifo_reset(int state);
 	void ioasic_fifo_w(uint16_t data);
 	uint16_t ioasic_fifo_r();
+
+	// ---- the sound board apart (sound_split) ----
+	static constexpr int kSoundStep = 200;   // microseconds
+	enum SndKind { SND_STEP, SND_RESET, SND_DATA, SND_READ, SND_ACK, SND_FIFO, SND_FIFO_RESET };
+	struct SndItem { msched::attotime at; uint32_t kind, data; };
+	struct SndState { uint32_t step = 0, taken = 0; uint16_t irq = 0x80, latch = 0x0c00, data2 = 0, out = 0; };
+	void snd_post(SndKind kind, uint32_t data = 0);
+	void snd_run(const SndItem &it);         // (the board's side)
+	void snd_until(uint32_t mark);           // the board has done the items before mark
+	void snd_adopt(const SndState &s);
+	void snd_step();                         // (the main CPU's timer)
+	void snd_catch_up();
+	void snd_irq();
+	uint32_t snd_fifo_bytes() const { return m_snd_put - m_snd_v.taken; }
+	bool m_snd_ahead = false;
+	std::unique_ptr<msched::scheduler> m_snd_sched;
+	msched::timer *m_snd_stop = nullptr, *m_snd_timer = nullptr;
+	SndItem m_snd_item{};
+	bool m_snd_stopped = false;
+	SndState m_snd_said[4];                  // the board's state at the end of the last steps
+	uint32_t m_snd_board_put = 0, m_snd_board_taken = 0;   // (the board's side) FIFO words in all
+	uint16_t m_snd_board_irq = 0x80;
+	SndState m_snd_v;                        // (the main CPU's side) as it sees the board
+	uint32_t m_snd_put = 0, m_snd_step = 1, m_snd_mark = 0, m_snd_count = 0;
+	uint32_t m_snd_in_step = 0, m_snd_out_step = 0, m_snd_fifo_step = 0;   // the step of its last write to each: older news of it do not count
+	std::deque<SndItem> m_snd_queue;         // (1: what the board has not done yet)
+	std::unique_ptr<RingWorker<SndItem>> m_snd_ring;
 	void pic_generate_serial();
 	uint8_t pic_status_r();
 	uint8_t pic_read();
@@ -346,4 +385,6 @@ private:
 	bool m_frame_done = false, m_shown = false;
 	uint64_t m_frames = 0;
 	uint64_t m_vd_writes[4] = {};
+	struct voodoo_thread_port *m_vd_port = nullptr;
+	uint32_t m_vd_window = ~0u;   // the Voodoo's 16 MB in the CPU's space while a write there goes straight to it, ~0 looked up
 };

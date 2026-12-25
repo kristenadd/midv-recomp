@@ -264,7 +264,12 @@ public:
 	int cpu_trigger = 0;                          // the trigger the CPU spins for (0: none)
 	std::function<void(const char *)> log;        // logerror text; nothing is formatted while unset
 
-	attotime time() const { return sched ? sched->time() : attotime::zero; }
+	attotime time() const { return worker ? worker_time : sched ? sched->time() : attotime::zero; }
+	// (voodoo1_device::set_thread) the device runs on its own thread: the time is that of the write being worked off
+	bool worker = false;
+	attotime worker_time = attotime::zero;
+	std::function<void()> settle;                 // called before a timer of the device or of its screen runs: the thread done and idle
+	void settled() { if (settle) settle(); }
 	const char *describe_context() const { return "voodoo"; }
 	input_stub input() const { return {}; }
 
@@ -321,7 +326,7 @@ public:
 
 	template <class C> emu_timer *timer_alloc(void (C::*fn)(s32), const char *, C *obj)
 	{
-		return machine().sched->timer_alloc([obj, fn](int32_t param) { (obj->*fn)(param); });
+		return machine().sched->timer_alloc([obj, fn](int32_t param) { obj->machine().settled(); (obj->*fn)(param); });
 	}
 
 	template <typename... Args> void logerror(const char *fmt, Args &&...args) const
@@ -421,6 +426,7 @@ public:
 	const bitmap_rgb32 &frame() const { return m_frame; }                // the last complete frame (the visible area)
 	bool frame_valid() const { return m_frame_valid; }
 	bool frame_changed() const { return m_frame_changed; }
+	bool copy_frame = true;                                              // (false: complete_frame leaves the picture where it is)
 	void complete_frame();                                               // finish_screen_updates + copy out
 
 private:

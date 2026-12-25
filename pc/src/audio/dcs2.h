@@ -49,6 +49,9 @@ public:
 	// board keeps its own cycle count and the host advances it.
 	void attach(msched::scheduler &sched, msched::exec_device &host);
 	msched::exec_device *exec() const { return m_exec; }
+	uint16_t latch_control() const { return m_latch_control; }   // (the latches as they are, nothing done by looking)
+	uint16_t output_word() const { return m_output_data; }
+	void host_apart() { m_host = nullptr; }   // (after attach: the host runs on another thread, nothing here touches it)
 
 	// Sound: stereo interleaved int16 frames (left, right) at 'rate' frames per second, in emulated-time order. MAME's midvplus
 	// routes DCS channel 0 to the speaker's right input and channel 1 to the left one; the frames are delivered that way.

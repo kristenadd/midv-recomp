@@ -6,9 +6,9 @@ namespace mvd {
 
 void screen_device::start(int width, int height, const rectangle &visarea, attotime frame_period)
 {
-	m_vblank_begin_timer = m_machine.sched->timer_alloc([this](int32_t param) { vblank_begin(param); });
-	m_vblank_end_timer = m_machine.sched->timer_alloc([this](int32_t param) { vblank_end(param); });
-	m_scanline0_timer = m_machine.sched->timer_alloc([this](int32_t) { reset_partial_updates(); });
+	m_vblank_begin_timer = m_machine.sched->timer_alloc([this](int32_t param) { m_machine.settled(); vblank_begin(param); });
+	m_vblank_end_timer = m_machine.sched->timer_alloc([this](int32_t param) { m_machine.settled(); vblank_end(param); });
+	m_scanline0_timer = m_machine.sched->timer_alloc([this](int32_t) { m_machine.settled(); reset_partial_updates(); });
 
 	m_width = width;
 	m_height = height;
@@ -144,7 +144,7 @@ void screen_device::complete_frame()
 	int const w = m_visarea.width(), h = m_visarea.height();
 	if (m_frame.width() != w || m_frame.height() != h)
 		m_frame.allocate(w, h);
-	for (int y = 0; y < h; y++)
+	for (int y = 0; copy_frame && y < h; y++)
 		std::memcpy(&m_frame.pix(y), &m_bitmap.pix(m_visarea.min_y + y, m_visarea.min_x), size_t(w) * 4);
 	m_frame_changed = m_changed;
 	m_changed = false;

@@ -27,6 +27,7 @@
 #include "input/ffb_modern.h"
 #include "machine/seattle_telemetry.h"
 #include "config/settings.h"
+#include "platform/os.h"
 
 #include <chrono>
 #include <memory>
@@ -156,6 +157,7 @@ int main(int argc, char **argv)
 	m.full_rate = full_rate;
 	m.fast_copy = fast_copy;
 	m.ether_paced = !ether_unpaced;
+	if (const char *s = std::getenv("SOUND_SPLIT")) { m.sound_split = std::atoi(s); m.sound_core = std::getenv("SOUND_CORE") ? std::atoi(std::getenv("SOUND_CORE")) : -1; }   // (Seattle::sound_split)
 	if (!m.load(zip, chd, version, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
 	std::unique_ptr<mips::Mips3Recompiler> recomp;
 	if (recomp_out)
@@ -167,6 +169,12 @@ int main(int argc, char **argv)
 		recomp->add_space(0x80000000u, uint32_t(m.ram_size()));
 		recomp->add_space(0xbfc00000u, 0x80000u);
 		recomp->add_space(0xa0000000u, uint32_t(m.ram_size()));
+		if (const char *from = std::getenv("RECOMP_FROM"))   // (development: the main CPU's program only, from a run's snapshot)
+		{
+			if (!recomp->load(from) || !recomp->write(recomp_out, std::getenv("RECOMP_NAME") ? std::getenv("RECOMP_NAME") : version.c_str(), std::getenv("RECOMP_PARTS") ? std::atoi(std::getenv("RECOMP_PARTS")) : 8))
+			{ std::fprintf(stderr, "recompiler: nothing written from %s\n", from); return 3; }
+			return 0;
+		}
 		recomp->collect();
 		// the sound program as the other games' (RECOMP_DCS_PARTS files, <path>_dcs_<k>.cpp): what the ADSP-2115 runs,
 		// followed ahead from there when written
@@ -205,6 +213,9 @@ int main(int argc, char **argv)
 		if (!m.link.start(host, addr, port, lerr)) { std::fprintf(stderr, "link: %s\n", lerr.c_str()); return 1; }
 		if (!m_ether_log.empty()) m.ether_log = std::fopen(m_ether_log.c_str(), "w");
 	}
+	// (AUDIO_OUT=<file>: the sound, 16-bit stereo as the board gives it)
+	std::unique_ptr<FILE, int (*)(FILE *)> audio_out(std::getenv("AUDIO_OUT") ? std::fopen(std::getenv("AUDIO_OUT"), "wb") : nullptr, [](FILE *f) { return f ? std::fclose(f) : 0; });
+	if (audio_out) m.on_audio = [&audio_out](const int16_t *s, int n, double) { std::fwrite(s, 4, size_t(n), audio_out.get()); };
 	m.fixed_clock = true;
 	m.trace_unmapped = trace;
 	m.trace_io = trace_io;
@@ -301,7 +312,37 @@ int main(int argc, char **argv)
 				if (t >= trace_t0 && t < trace_t1) std::fprintf(stderr, "PC %08X t=%.7f\n", pc, t);
 			};
 		if (f == prof_from) m.cpu().on_block_start = [&prof](uint32_t pc) { prof[pc]++; };
+		// (measuring: RASTEROFF=<frame> draws nothing from there on; FRAMETIME=<every> writes the frames' times, the blocks run
+		//  and the clock, for tools that sample the process beside it)
+		static const int raster_off = std::getenv("RASTEROFF") ? std::atoi(std::getenv("RASTEROFF")) : -1;
+		static const int time_every = std::getenv("FRAMETIME") ? std::atoi(std::getenv("FRAMETIME")) : 0;
+		if (f == raster_off) m.voodoo().set_software_raster(false);
+		// (NOPICTURE=1: with it no picture of the frame buffer either. SPLIT_FROM=<frame>: from there on the sound board runs
+		//  a step behind (SOUND_SPLIT) and, with VOODOO_CORE, the Voodoo on its own thread)
+		static const bool no_picture = std::getenv("NOPICTURE") != nullptr;
+		static const int split_from = std::getenv("SPLIT_FROM") ? std::atoi(std::getenv("SPLIT_FROM")) : 0;
+		if (f == raster_off && no_picture) m.voodoo().set_picture(false);
+		if (f == split_from)
+		{
+			if (const char *c = std::getenv("VOODOO_CORE")) m.voodoo().set_thread(std::atoi(c));
+			m.set_sound_ahead(true);
+			if (const char *c = std::getenv("MAIN_CORE")) os::pin_thread_to_core(std::atoi(c));
+		}
+		const auto frame_t0 = std::chrono::steady_clock::now();
 		const bool shown = m.run_frame();
+		if (time_every > 0)
+		{
+			static double sum = 0, worst = 0; static uint64_t blocks0 = 0; static int pictures = 0;
+			const auto t1 = std::chrono::steady_clock::now();
+			const double ms = std::chrono::duration<double, std::milli>(t1 - frame_t0).count();
+			sum += ms; worst = std::max(worst, ms); pictures += shown;
+			if (f % time_every == time_every - 1)
+			{
+				std::fprintf(stderr, "TIME f%d mono %.6f mean %.2f worst %.2f ms, blocks a frame %.0f, pictures %d\n", f, std::chrono::duration<double>(t1.time_since_epoch()).count(),
+				             sum / time_every, worst, double(m.cpu().blocks_run - blocks0) / time_every, pictures);
+				sum = worst = 0; pictures = 0; blocks0 = m.cpu().blocks_run;
+			}
+		}
 		if (const char *tl = std::getenv("TLOG"))
 		{
 			// TLOG=<every>[,<from>]: the car's state the force feedback reads (src/machine/seattle_telemetry.cpp) and the Modern
@@ -372,6 +413,11 @@ int main(int argc, char **argv)
 	save_png(m, out + "/cs_last.png");
 	if (hashes) std::fclose(hashes);
 	if (!nvram_out.empty() && !m.save_nvram(nvram_out)) std::fprintf(stderr, "could not write the save to %s\n", nvram_out.c_str());
+	{
+		m.settle();
+		const auto v = m.voodoo().stats();
+		if (v.writes || m.sound_split) std::printf("threads: %llu Voodoo writes, %llu by the main CPU's thread, %llu waits, %.3f s; sound waits %.3f s\n", (unsigned long long)v.writes, (unsigned long long)v.direct, (unsigned long long)v.waits, v.waited, m.sound_waited());
+	}
 	if (!ram_out.empty())
 		if (FILE *f = std::fopen(ram_out.c_str(), "wb")) { std::fwrite(m.ram(), 1, m.ram_size(), f); std::fclose(f); }
 	std::printf("CPU: %llu recompiled blocks run, %llu instructions interpreted, %llu blocks missing in the module; pc %08X\n",

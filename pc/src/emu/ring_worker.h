@@ -16,9 +16,10 @@ template <class Item>
 class RingWorker
 {
 public:
-	// size: a power of two. core: the core the thread is pinned to, -1 any
-	RingWorker(uint32_t size, int core, std::function<void(const Item &)> run)
-		: m_ring(size), m_mask(size - 1), m_core(core), m_run(std::move(run)), m_thread([this] { loop(); }) {}
+	// size: a power of two. core: the core the thread is pinned to, -1 any. batch: a power of two, the worker sees new items
+	// after that many at the latest. spins: how long the worker stays awake with nothing to do
+	RingWorker(uint32_t size, int core, std::function<void(const Item &)> run, uint32_t batch = 32, int spins = 6000)
+		: m_ring(size), m_mask(size - 1), m_batch(batch - 1), m_spins(spins), m_core(core), m_run(std::move(run)), m_thread([this] { loop(); }) {}
 	~RingWorker()
 	{
 		sync();
@@ -36,8 +37,10 @@ public:
 			while (m_put - (m_tail_seen = m_tail.load(std::memory_order_acquire)) > m_mask) pause(spins);
 		}
 		m_ring[m_put++ & m_mask] = it;
-		if ((m_put & 31) == 0) flush();
+		if ((m_put & m_batch) == 0) flush();
 	}
+	// (a hint: the places some way ahead are written soon)
+	void prefetch(uint32_t ahead) const { __builtin_prefetch(&m_ring[(m_put + ahead) & m_mask], 1); }
 	// n items at once: make(0) to make(n - 1)
 	template <class Make> void push_many(uint32_t n, Make make)
 	{
@@ -91,7 +94,7 @@ private:
 				continue;
 			}
 			if (m_quit.load(std::memory_order_relaxed)) return;
-			if (++idle < 6000) { os::cpu_relax(); continue; }   // (the next item mostly comes within microseconds; awake for longer: slower on the cabinet)
+			if (++idle < m_spins) { os::cpu_relax(); continue; }   // (the next item mostly comes within microseconds; awake for longer: slower on the cabinet)
 			std::unique_lock<std::mutex> lk(m_mx);
 			m_sleeping.store(true, std::memory_order_seq_cst);
 			m_cv.wait(lk, [&] { return m_quit.load() || m_head.load(std::memory_order_seq_cst) != t; });
@@ -101,14 +104,17 @@ private:
 	}
 
 	std::vector<Item> m_ring;
-	const uint32_t m_mask;
+	const uint32_t m_mask, m_batch;
+	const int m_spins;
 	const int m_core;
 	std::function<void(const Item &)> m_run;
-	uint32_t m_put = 0, m_tail_seen = 0;   // (the writer's)
+	// (each side's own on lines of its own: the worker reads what stands above for every item)
+	alignas(64) uint32_t m_put = 0;        // (the writer's)
+	uint32_t m_tail_seen = 0;
 	alignas(64) std::atomic<uint32_t> m_head{0};
 	alignas(64) std::atomic<uint32_t> m_tail{0};
 	alignas(64) std::atomic<bool> m_sleeping{false};
-	std::atomic<bool> m_quit{false};
+	alignas(64) std::atomic<bool> m_quit{false};
 	std::mutex m_mx;
 	std::condition_variable m_cv;
 	std::thread m_thread;   // (last: it uses all of the above)

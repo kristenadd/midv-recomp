@@ -17,6 +17,7 @@
 #include <memory>
 
 #include "emu/mame_sched.h"
+#include "emu/ring_worker.h"
 #include "video/voodoo/voodoo_sink.h"
 
 // the screen as the Voodoo's video registers program it (MAME: screen().configure from recompute_video_timing)
@@ -26,6 +27,48 @@ struct voodoo_screen_timing
 	int vis_min_x, vis_max_x, vis_min_y, vis_max_y;   // the visible area within them (inclusive)
 	msched::attotime frame_period;
 	double refresh_hz;
+};
+
+// what the CPU's side of the chip's thread needs for a write (voodoo1_device::set_thread): a few instructions, inlined where
+// the CPU's writes arrive. An item of the ring is 8 bytes: the value, the offset (22 bits) and the CPU's cycles since the
+// item before (10 bits); kSpecial as the offset (never a write of its own): the cycles are 0, a new time base, its place in
+// `bases`, or 1, that many cycles more
+struct voodoo_thread_port
+{
+	static constexpr uint32_t kSpecial = 0x3fffff, kSize = 1u << 13;
+	RingWorker<uint64_t> ring;
+	msched::exec_device &cpu;
+	alignas(64) int credit = 0;                         // writes that certainly cannot stall the CPU
+	bool idle = true;                                   // settled, nothing handed over since
+	uint32_t cycles = 0;                                // the last item's, since the base
+	msched::attotime base = msched::attotime::never;
+	uint32_t base_put = 0;
+	uint8_t postable[512] = {};                         // the registers whose writes go through the FIFO; the second half by their other addresses
+	std::vector<msched::attotime> bases;                // (as many as the ring has places: none is written over before its use)
+
+	voodoo_thread_port(msched::exec_device &c, int core, std::function<void(const uint64_t &)> run)
+		: ring(kSize, core, std::move(run), 8, 2000000), cpu(c), bases(kSize) {}
+
+	void put(uint32_t offset, uint32_t since, uint32_t data)
+	{
+		ring.push(uint64_t(data) << 32 | offset << 10 | since);
+	}
+	bool post(uint32_t offset, uint32_t data)
+	{
+		if (credit <= 0 || !(offset >> 20 ? offset != kSpecial : postable[(offset >> 11 & 0x100) | (offset & 0xff)]) || !cpu.executing()) return false;
+		credit--;
+		idle = false;
+		msched::attotime b;
+		uint32_t c;
+		cpu.time_parts(b, c);
+		if (b != base) { base = b; bases[base_put] = b; put(kSpecial, 0, base_put); base_put = (base_put + 1) & (kSize - 1); cycles = 0; }
+		uint32_t since = c - cycles;
+		cycles = c;
+		if (since > 1023) { put(kSpecial, 1, since); since = 0; }
+		put(offset, since, data);
+		ring.prefetch(16);
+		return true;
+	}
 };
 
 class voodoo1_device
@@ -88,6 +131,21 @@ public:
 	// timing, so the game runs the same): with the GPU renderer, which draws them from the sink. LFB writes still land.
 	void set_software_raster(bool on);
 
+	// false: no picture is made of the frame buffer (screen_update has the last one): for a renderer that draws from the sink
+	void set_picture(bool on);
+	bool picture() const;
+
+	// The chip on a thread of its own, kept on this core (-1 any): write() hands every write over with its time and goes on;
+	// the thread does what the device would have done at that time, so nothing about the game changes. The caller waits for
+	// it where it needs the device: reads, the device's and its screen's timers, registers that act at once (fbiInit and the
+	// video's), a write that might stall the CPU, and every other call here. A draw sink is called on the thread.
+	// To be called after device_start; not undone.
+	void set_thread(int core);
+	void settle();                              // until the thread has done everything
+	voodoo_thread_port *thread_port() { return m_port; }   // (nullptr: no thread) post(): true when the write was handed over, else write() it
+	struct thread_stats { uint64_t writes = 0, direct = 0, waits = 0; double waited = 0.0; };   // (direct: writes done by the caller)
+	thread_stats stats() const;
+
 	// raw access, for tools and tests
 	const uint8_t *fbram() const;
 	uint32_t fbram_size() const;
@@ -96,7 +154,10 @@ public:
 
 private:
 	struct impl;
+	struct split;
 	std::unique_ptr<impl> m;
+	voodoo_thread_port *m_port = nullptr;
+	std::unique_ptr<split> m_split;   // (set_thread; gone before the device)
 	int m_scr_w = 640, m_scr_h = 480;
 	uint32_t m_scr_hz = 57;
 };

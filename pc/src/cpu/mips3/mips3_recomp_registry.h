@@ -15,7 +15,7 @@
 namespace mips { class Mips3; }
 
 // the interface between the program and a module's MIPS blocks; changed when either side changes
-#define MIPS3_RC_ABI 2u
+#define MIPS3_RC_ABI 4u
 
 // The Mips3 member functions the handlers call that are not inline: the program's, called for a block of a module.
 struct Mips3RcHost
@@ -40,6 +40,10 @@ struct Mips3RcHost
 // an ERET / SYSCALL / BREAK), the function that runs it (none: a beginning inside a block, left to the interpreter) and
 // its chain flag (laid out as Mips3::Block, which it is registered as).
 struct Mips3RecompBlock { uint32_t pc; uint32_t words; const uint32_t *code; void (*fn)(mips::Mips3 &); uint8_t *chain; };
+// A chunk of the lean generator (Mips3::LeanChunk, which it is registered as): its words, its flag's place (its blocks'
+// `chain`: only a name here) and the hooks the generator knew in it. A function made of several pieces of the
+// program has an entry for each, one after the other (parts, at the first).
+struct Mips3RecompChunk { uint32_t pc; uint32_t words; const uint32_t *code; uint8_t *chain; uint32_t top; const uint32_t *hooks; uint32_t nhooks; uint32_t parts; };
 // layout: the layout of the program's Mips3 object the set was made for (mips3_recomp_layout); hotspots: a number made of
 // the machine's hotspots (Mips3::add_hotspot), whose cycles the blocks hold as constants; host: where the set's blocks
 // find the program's table (set when the set is attached)
@@ -52,6 +56,9 @@ struct Mips3RecompSet
 	uint32_t layout;
 	uint32_t hotspots;
 	const Mips3RcHost **host;
+	const Mips3RecompChunk *chunks;   // (lean sets only, else none)
+	size_t nchunks;
+	uint32_t ram_size;
 };
 // the sets the program knows: registered by a module when it is loaded (recomp_module.cpp; in a module, its own list)
 void mips3_recomp_register(Mips3RecompSet *set);

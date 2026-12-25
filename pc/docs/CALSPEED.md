@@ -496,7 +496,8 @@ edges from its first picture.
 ## On the Arcade1Up cabinet (24 December 2026)
 
 A feasibility check, no port: can the cabinet (four Cortex-A53s at 1.83 GHz, 32-bit Android 10) run the game?
-**It runs it correctly, but a race at about a third of full speed.** Not worth a port as things stand.
+**It runs it correctly, but a race at about a third of full speed.** Not worth a port as things stood
+(the next section: a leaner recompiler changes that).
 
 `calspeed_headless` built for 32-bit ARM, with the module of 2.1a built for it too, on one core: boot, coins, track and
 car selection and a race with 0 blocks missing. One scripted race on one track; the car spent much of it along a wall.
@@ -532,6 +533,120 @@ What the 32-bit build needed (in a test copy only, not in the source):
 - The module generator writes the layout of `Mips3` as the 64-bit host has it, and the loader compares it. The pointers
   `vtlb`, `rfast`, `wfast`, `vr` and `vw` were aligned to 8 bytes so that both agree, and `sizeof(Mips3::Block)` in the
   layout's hash was fixed at the host's 32. A real port should work out the target's layout instead.
+
+## A leaner recompiler for the cabinet (25 December 2026)
+
+An experiment: can 32-bit code from a leaner generator make the game feasible on the cabinet? **Yes for the main CPU
+by itself, but not for the whole machine (next section, measured later the same day): 32.9 ms a race frame became 12.2-13.2 ms (slowest second 13.7), of 16.6.** No renderer, app or
+controls were made. The generator is behind `RECOMP_LEAN` (tools/recomp/README.md); without it the output is as before.
+
+The limits set beforehand, main CPU (game code, run loop, the core's own functions, hooks; without Voodoo, bus and
+sound): up to 11 ms California Speed and San Francisco Rush both realistic, 11-14 ms California Speed only, above 14 stop.
+
+Each step on the cabinet, one core, drawing off, the same scripted race (frames 2519-3400), nothing else running:
+
+| Step (each includes those above it) | Mean ms | Slowest second |
+|---|---|---|
+| the generator as it was | 32.95 | 34.60 |
+| registers in local variables, FPU test once per block, pc only where needed | 21.41 | 22.91 |
+| values known to be sign-extended in 32 bits | 21.99 | 23.37 |
+| direct test for RAM (not measured by itself) | | |
+| accesses from one base register tested together | 21.02 | 22.20 |
+| on to the next block without the run loop, within a function | 19.54 | 23.27 |
+| the same for routines and calls in pieces of any length | 17.73 | 18.86 |
+| routines that call each other in one function (call profile), device writes called directly, idle hooks passed over | 13.47 | 14.41 |
+| stack pointer tested once per way in | 13.51 | 14.43 |
+| those functions 1200 words at most instead of 4000 | 12.41, 12.15, 12.40 | 13.33, 12.79, 13.59 |
+
+Three other tracks, final version: 12.75 / 13.58, 13.16 / 13.74, 12.92 / 13.72. Runs of the same thing differ by about
+0.3 ms, so differences below that say nothing.
+
+| A race frame | Before | After |
+|---|---|---|
+| MIPS instructions | 1.91 million | the same |
+| ARM instructions, main CPU (from counters, about) | 32 million, 17 per MIPS instruction | 13.5 million, 7 |
+| cycles per ARM instruction | 2.0 | 1.7 |
+| times through the run loop | 59,000 | 14,000 |
+
+No waiting loop worth skipping: about 405 reads of the Voodoo's status a frame, already charged 1000 cycles each.
+
+What did not help:
+- ARM instead of Thumb code: 15.50 ms; `-Os`: 14.40 (both against 13.51). The instruction cache is a large part of what is left.
+- A mask handing on from block to block which registers are sign-extended: 12.96 against 12.41. Taken out again.
+- The sign-extension step alone; stack tests with a fixed margin (the stacks are at the very top of RAM); cutting
+  functions at fixed lengths (8 million instructions interpreted).
+- From the day before: a compiler profile, 2 %.
+
+Checks against the interpreter on the Mac, final version: the scripted race (4200 frames), the attract mode (5400),
+`--no-lod`, `--no-lod --full-rate`, `--no-fast-copy` (3000 each) and three other tracks (3100 each): pictures and RAM of
+every frame, device traffic and the RAM at the end identical, 0 blocks missing. **Not 0 interpreted:** about 195,000
+instructions a run, nearly all while loading and in the menus, about 2 a frame in the race. Not tested by themselves:
+exceptions in delay slots. Under the overclock every block goes back to the run loop: right, but not faster.
+
+What the number leaves out, so what a port has to show first:
+- Voodoo device 10-12 ms, sound 5.3 ms, bus and clock 4.8 ms a frame, all on the same core in this test (30 ms a frame
+  together). They must go to other cores. The 26,000 Voodoo writes a frame have to be handed over by the main core; that
+  is not measured, 1-2 ms would leave 1.5-3 ms.
+- The game makes a picture every second frame and its frames are uneven: single ones took 49 ms where the mean was 33. The averages
+  only hold with a picture in reserve.
+- Drawing with OpenGL ES, heat over a long session, the 10 other tracks and linked play: not measured.
+
+San Francisco Rush and Rush The Rock (MAME 0.289, ROMs and disks checked; nothing ported): the Flagstaff board is as
+assumed, an R5000 at 200 MHz (four times 50 MHz), 8 MB of RAM, a Voodoo 1 with two texture units, the CAGE sound board
+with a TMS32C031, and an Ethernet chip. A CPU a third faster makes the limit about 10.5 ms rather than 11. Traces of scripted races with
+eight cars (two frames at a time, five or six places each):
+
+| | Million instructions a frame, mean (highest) | Jumps, thousands | 64-bit |
+|---|---|---|---|
+| California Speed, same method | 1.68 (2.23) | 114-236 | 8-13 % |
+| San Francisco Rush | 1.50 (1.76) | 113-154 | 0-1 % |
+| Rush The Rock | 1.39 (1.76) | 96-151 | 4-6 % |
+
+In proportion that is 10-11 ms mean, at or over its limit, with a heavier Voodoo and another sound CPU. An estimate from few
+samples, not a measurement: doubtful, not to be started before California Speed has shown the Voodoo on another core.
+
+## The Voodoo and the sound on their own cores (25 December 2026, later)
+
+The test the section above asked for. **No-go: 20.0-21.6 ms a race frame where 16.6 are needed, 77-83 % of full speed,
+and nothing is drawn yet.** This replaces that section's "with little to spare"; San Francisco Rush is not worth starting for
+this cabinet either (its main CPU was estimated at 10-11 ms, with a heavier Voodoo). No renderer, app or controls were made.
+
+Main CPU on core 1, Voodoo on core 2, sound on core 3, triangles not drawn, no picture made; scripted race, frames 2519-3400:
+
+| | Mean ms | Slowest second | Slowest frame | Two frames over 33.1 ms |
+|---|---|---|---|---|
+| all on one core | 28.60 | 34.90 | 65.6 | 100 % |
+| Voodoo apart, first version | 28.38 | 32.75 | 59.5 | 100 % |
+| Voodoo and sound apart, first version (twice) | 25.01, 24.96 | 30.84, 30.74 | 62.4, 63.5 | 100 % |
+| the same, 8-byte items, writes handed over inline, threads that do not sleep | 20.09 | 24.91 | 57.4 | 99 % |
+| the same, each side's variables on their own cache lines | 20.13 | 24.95 | 54.9 | 99 % |
+| that version without the profiler running | 20.00 | 24.94 | 56.6 | 99 % |
+| track w100 | 20.86 | 23.56 | 43.9 | 100 % |
+| track w185 | 19.98 | 23.37 | 40.6 | 97 % |
+| track w235 | 21.57 | 23.61 | 63.2 | 100 % |
+
+The game makes a picture every second frame, so two frames together (33.1 ms) are what counts: nearly every pair is late.
+
+Where the main CPU's core spends its time (profiler, the four tracks): game code 11.4-11.9 ms, handing over Voodoo writes 3.0-3.5,
+bus, clock and the rest 3.0-3.5, waiting for the other two 2.2-3.0. The other cores are not the limit: Voodoo 7.3-8.4 ms of work,
+sound 4.4-5.2. Without any waiting it would still be about 18 ms. Only with the hand-over free as well would it be about 15.
+
+How it works (off unless asked for; the desktop programs do not use it):
+- Voodoo (`voodoo1_device::set_thread`): each write goes into a ring with its emulated time. The main CPU waits at reads
+  that follow new writes (about 120 of 430 a frame), at the device's and the screen's timers, and when a write could stall.
+- Sound (`Seattle::sound_split`): the board runs in steps of 200 us, the main CPU sees its state one step late. From
+  power-on this fails (the game does not start), so it is only switched on in the race; a port would have to switch it off for every load.
+- The headless program: `VOODOO_CORE`, `SOUND_SPLIT` (1 the same model without a thread, 2 with), `SOUND_CORE`,
+  `MAIN_CORE`, `SPLIT_FROM=<frame>`, `NOPICTURE`, `AUDIO_OUT=<file>`; a core of -1 is any.
+
+Checks on the Mac, final version: with the Voodoo's thread the race, the attract mode, `--no-lod --full-rate` and track w235 are
+identical to the interpreter (pictures, RAM, device traffic); w100, w185 and `--no-lod` were on the version before the
+cache-line change. Sound with and without its thread: the same pictures, RAM and traffic. Against the original
+sound timing the game is not identical (race clock 0.01-0.02 s off); loudness the same, no dropouts, not listened to. Thread sanitizer: no report.
+
+What could still be tried, none of it measured: the game's display-list writer replaced by native code that hands over whole
+triangles instead of 26,000 single writes (hand-over, bus and part of the game code at once). It would have to save
+about 5 ms and leave room for the renderer.
 
 ## Open
 

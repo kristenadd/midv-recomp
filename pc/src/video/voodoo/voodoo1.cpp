@@ -1,6 +1,7 @@
 // voodoo1_device (voodoo1.h): MAME's voodoo_1_device with its screen and the owner's hooks, and the draw sink's calls.
 #include "voodoo1.h"
 #include "voodoo.h"
+#include "../../emu/ring_worker.h"
 
 namespace mvd {
 
@@ -151,6 +152,79 @@ struct voodoo1_device::impl : public mvd::voodoo_1_device
 	using voodoo_1_device::m_tmumem0_in_mb;
 	using voodoo_1_device::m_tmumem1_in_mb;
 	using voodoo_1_device::m_chipmask;
+	using voodoo_1_device::m_reg;
+	using voodoo_1_device::m_regtable;
+	using voodoo_1_device::operation_pending;
+	using voodoo_1_device::flush_fifos;
+
+	bool picture = true;
+
+	// (split) how many writes from now on certainly cannot stall the CPU (add_to_fifo), whatever the chip's time
+	int credit() const
+	{
+		if (int(m_stall_state) != 0) return 0;
+		if (!m_reg.fbi_init0().stall_pcie_for_hwm()) return 1 << 30;
+		const int pci = m_pci_fifo.items() / 2, pci_left = m_pci_fifo.space() / 2 - int(m_reg.fbi_init0().pci_fifo_lwm()) - 1;
+		if (!m_reg.fbi_init0().enable_memory_fifo()) return std::max(pci_left, 0);
+		const int left = int(memory_fifo_free()) - 32 * int(m_reg.fbi_init0().memory_fifo_hwm()) - pci - 1;
+		// (everything may go on to the memory FIFO, and does before the PCI FIFO is that full)
+		if (m_reg.fbi_init0().lfb_to_memory_fifo() && m_reg.fbi_init0().texmem_to_memory_fifo() && m_reg.fbi_init4().memory_fifo_lwm() > m_reg.fbi_init0().pci_fifo_lwm())
+			return std::max(left, 0);
+		return std::max(std::min(left, pci_left), 0);
+	}
+};
+
+// the chip's thread (voodoo1_device::set_thread)
+struct voodoo1_device::split : voodoo_thread_port
+{
+	alignas(64) impl &dev;                                  // (the thread's: apart from what the caller writes)
+	const int64_t cycle;                                    // attoseconds
+	alignas(64) thread_stats st;
+	bool remap = false;
+
+	split(impl &d, msched::exec_device &c, int core) : voodoo_thread_port(c, core, [this](const uint64_t &it) { run(it); }), dev(d), cycle(c.cycles_to_attotime(1).m_attoseconds)
+	{
+		for (uint32_t r = 0; r < 256; r++) postable[r] = dev.m_regtable[r].is_fifo();
+		remap = !dev.m_reg.fbi_init3().tri_register_remap();
+		refresh();
+	}
+
+	// (the thread's)
+	void run(uint64_t it)
+	{
+		const uint32_t offset = uint32_t(it) >> 10, since = uint32_t(it) & 1023, data = uint32_t(it >> 32);
+		msched::attotime &t = dev.machine().worker_time;
+		int64_t more = since;
+		if (offset == kSpecial)
+		{
+			if (since == 0) { t = bases[data]; return; }
+			more = data;
+		}
+		t.m_attoseconds += more * cycle;                    // (as exec_device::cycles_to_attotime for less than a second)
+		if (t.m_attoseconds >= msched::ATTOSECONDS_PER_SECOND) { t.m_attoseconds -= msched::ATTOSECONDS_PER_SECOND; t.m_seconds++; }
+		if (offset == kSpecial) return;
+		dev.machine().worker = true;
+		dev.write(offset, data, 0xffffffffu);
+	}
+	// (the caller's, the thread idle) what the next writes may do
+	void refresh()
+	{
+		credit = dev.credit();
+		if (const bool r = dev.m_reg.fbi_init3().tri_register_remap(); r != remap)
+		{
+			remap = r;
+			for (uint32_t i = 0; i < 256; i++) postable[256 + i] = dev.m_regtable[r ? mvd::voodoo::voodoo_regs::alias(i) : i].is_fifo();
+		}
+	}
+	void settle()
+	{
+		if (idle) return;
+		st.waits++;
+		ring.sync();
+		dev.machine().worker = false;
+		idle = true;
+		refresh();
+	}
 };
 
 voodoo1_device::voodoo1_device(int fbmem_mb, int tmu0_mb, int tmu1_mb, uint32_t clock)
@@ -170,8 +244,8 @@ void voodoo1_device::set_scheduler(msched::scheduler *sched, msched::exec_device
 
 void voodoo1_device::set_status_cycles(uint32_t cycles) { m->set_status_cycles(cycles); }
 void voodoo1_device::set_vretrace_cycles(uint32_t cycles) { m->set_vretrace_cycles(cycles); }
-void voodoo1_device::set_pixel_time(uint32_t num, uint32_t den) { m->set_pixel_time(num, den); }
-void voodoo1_device::set_work_time(uint32_t num, uint32_t den) { m->set_work_time(num, den); }
+void voodoo1_device::set_pixel_time(uint32_t num, uint32_t den) { settle(); m->set_pixel_time(num, den); }
+void voodoo1_device::set_work_time(uint32_t num, uint32_t den) { settle(); m->set_work_time(num, den); }
 
 void voodoo1_device::set_screen_defaults(int width, int height, uint32_t refresh_hz)
 {
@@ -197,6 +271,12 @@ void voodoo1_device::device_start()
 	screen.frame_cb = [this]() { if (frame_cb) frame_cb(); };
 	screen.update_fn = [this](mvd::bitmap_rgb32 &bitmap, const mvd::rectangle &cliprect) -> uint32_t
 	{
+		if (!m->picture)
+		{
+			// (what the update does to the device, without the picture)
+			if (!m->m_reg.fbi_init1().software_blank() && m->operation_pending()) m->flush_fifos(m->machine().time());
+			return mvd::UPDATE_HAS_NOT_CHANGED;
+		}
 		// voodoo_pci_device::screen_update
 		return m->update(bitmap, cliprect) ? 0 : mvd::UPDATE_HAS_NOT_CHANGED;
 	};
@@ -205,11 +285,50 @@ void voodoo1_device::device_start()
 	m->device_start();
 }
 
-void voodoo1_device::device_reset() { m->device_reset(); }
+void voodoo1_device::device_reset() { settle(); m->device_reset(); if (m_split) m_split->refresh(); }
 
-uint32_t voodoo1_device::read(uint32_t offset, uint32_t mem_mask) { return m->read(offset, mem_mask); }
-void voodoo1_device::write(uint32_t offset, uint32_t data, uint32_t mem_mask) { m->write(offset, data, mem_mask); }
-void voodoo1_device::set_init_enable(uint32_t value) { m->set_init_enable(value); }
+uint32_t voodoo1_device::read(uint32_t offset, uint32_t mem_mask)
+{
+	settle();
+	const uint32_t v = m->read(offset, mem_mask);
+	if (m_split) m_split->refresh();
+	return v;
+}
+void voodoo1_device::write(uint32_t offset, uint32_t data, uint32_t mem_mask)
+{
+	if (m_split)
+	{
+		if (mem_mask == 0xffffffffu)
+		{
+			if (m_split->post(offset, data)) return;
+			if (m_split->credit <= 0) { settle(); if (m_split->post(offset, data)) return; }
+		}
+		settle();
+		m_split->st.direct++;
+		m->write(offset, data, mem_mask);
+		m_split->refresh();
+		return;
+	}
+	m->write(offset, data, mem_mask);
+}
+void voodoo1_device::set_init_enable(uint32_t value) { settle(); m->set_init_enable(value); }
+
+void voodoo1_device::settle() { if (m_split) m_split->settle(); }
+void voodoo1_device::set_thread(int core)
+{
+	if (m_split) return;
+	m_split = std::make_unique<split>(*m, *m->machine().cpu, core);
+	m_port = m_split.get();
+	m->machine().settle = [this]() { settle(); };
+}
+voodoo1_device::thread_stats voodoo1_device::stats() const
+{
+	thread_stats t;
+	if (m_split) { t = m_split->st; t.writes = m_split->ring.mark(); t.waited = m_split->ring.waited; }
+	return t;
+}
+bool voodoo1_device::picture() const { return m->picture; }
+void voodoo1_device::set_picture(bool on) { settle(); m->picture = on; m->screen().copy_frame = on; }
 
 bool voodoo1_device::screen_update(uint32_t *dst, int stride, int &w, int &h) const
 {
@@ -231,6 +350,7 @@ bool voodoo1_device::screen_update(uint32_t *dst, int stride, int &w, int &h) co
 
 bool voodoo1_device::screen_update_now(uint32_t *dst, int stride, int &w, int &h)
 {
+	settle();
 	auto const &vis = m->screen().visible_area();
 	mvd::bitmap_rgb32 bitmap;
 	bitmap.allocate(vis.right() + 1, vis.bottom() + 1);
@@ -268,9 +388,9 @@ voodoo_screen_timing voodoo1_device::screen_timing() const
 int voodoo1_device::vpos() const { return m->screen().vpos(); }
 uint64_t voodoo1_device::frame_number() const { return m->screen().frame_number(); }
 
-void voodoo1_device::set_draw_sink(voodoo_draw_sink *sink) { m->m_draw_sink = sink; }
-void voodoo1_device::draw_state(voodoo_draw_state &state) { m->sink_state(state); }
-void voodoo1_device::set_software_raster(bool on) { m->renderer().draw_pixels = on; }
+void voodoo1_device::set_draw_sink(voodoo_draw_sink *sink) { settle(); m->m_draw_sink = sink; }
+void voodoo1_device::draw_state(voodoo_draw_state &state) { settle(); m->sink_state(state); }
+void voodoo1_device::set_software_raster(bool on) { settle(); m->renderer().draw_pixels = on; }
 
 const uint8_t *voodoo1_device::fbram() const { return m->m_fbram; }
 uint32_t voodoo1_device::fbram_size() const { return uint32_t(m->m_fbmem_in_mb) * 1024 * 1024; }

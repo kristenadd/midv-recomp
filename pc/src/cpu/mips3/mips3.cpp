@@ -6,6 +6,12 @@
 #include <algorithm>
 #include <cstdio>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MIPS_EXPECT(x, v) __builtin_expect((x), (v))
+#else
+#define MIPS_EXPECT(x, v) (x)
+#endif
+
 namespace mips {
 
 const char *handler_name(Op o)
@@ -84,6 +90,8 @@ void Mips3::map_ram(uint32_t base, uint32_t size, uint8_t *mem, bool writable)
 		wfast[(base + off) >> 12] = writable ? mem + off : nullptr;
 		fast_ppage((base + off) >> 12);
 	}
+	// (the RAM's last page: all of it may be there now)
+	if (m_lean_ram_size && base < m_lean_ram_size && base + size >= m_lean_ram_size) lean_map();
 }
 
 void Mips3::attach(msched::scheduler &s, msched::exec_device &e)
@@ -184,6 +192,7 @@ void Mips3::update_sr()
 	if (user_check && !m_vnone) m_vnone.reset(new uintptr_t[1u << 20]());
 	vr = user_check ? m_vnone.get() : m_vr.get();
 	vw = user_check ? m_vnone.get() : m_vw.get();
+	if (user_check && !m_lean.empty()) { clear_fast_slots(); lean_recheck = 1; }
 }
 
 void Mips3::add_hotspot(uint32_t hpc, uint32_t opcode, uint32_t cycles) { m_hotspots[hpc] = Hotspot{ opcode, cycles }; }
@@ -597,6 +606,11 @@ void Mips3::interpret_delay_slot(int cycles_before)
 void Mips3::run(int)
 {
 	check_irqs();
+	if (!m_lean.empty())
+	{
+		// (with an overclock, or with blocks that may not chain: every lean block comes back to the loop below)
+		if (use_blocks && chain && overclock_q4 <= 4) { run_lean(); return; }
+	}
 	// (MAME's DRC leaves when the count goes below zero after a sequence: COND_S, so a count of 0 runs one more)
 	while (icount >= 0)
 	{
@@ -612,6 +626,8 @@ void Mips3::run(int)
 		block_fn f = use_blocks ? find_block(pc) : nullptr;
 		if (f)
 		{
+			// (a lean block's: every block comes back here; the count goes up again between blocks, so the last one's cycles go)
+			lean_bias = m_lean.empty() ? 0 : kLeanBias; lean_pre = 0; lean_recheck = 0;
 			f(*this);
 			blocks_run++;
 			if (resume)
@@ -656,6 +672,142 @@ void Mips3::register_blocks(const Block *blocks, size_t n)
 	if (!s_chain_owner) s_chain_owner = this;
 	chain = s_chain_owner == this;
 	unchain_all();
+}
+
+// ------------------------------------------------------------------ the lean generator's blocks (mips3_lean.h)
+void Mips3::register_lean(const LeanChunk *chunks, size_t n, uint32_t ram_size)
+{
+	for (size_t i = 0; i < n; i += chunks[i].parts) { m_lean[chunks[i].chain] = LeanState{ &chunks[i], 0 }; m_lean_top = std::max(m_lean_top, chunks[i].top); }
+	m_lean_ram_size = ram_size;
+	lean_map();
+}
+
+// the RAM at 80000000 in one piece of host memory, or not
+void Mips3::lean_map()
+{
+	lean_ram = nullptr;
+	if (!m_lean_ram_size || !rfast[0]) return;
+	for (uint32_t p = 0; p < m_lean_ram_size >> 12; p++)
+		if (rfast[p] != rfast[0] + (size_t(p) << 12)) return;
+	lean_ram = reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(rfast[0]) - uintptr_t(0x80000000u));
+}
+
+void Mips3::lean_protected(uint32_t page)
+{
+	if (!m_lean_top || page < (m_lean_top >> 12) || page >= (m_lean_ram_size >> 12)) return;
+	if (m_lean_high.empty())
+	{
+		for (auto &l : m_lean) if (l.second.c->top) l.second.state = 0;
+		clear_fast_slots();
+		lean_recheck = 1;
+	}
+	m_lean_high.push_back(page);
+}
+
+// all of a chunk's words compared with memory, its pages protected as a block's are (check_block)
+bool Mips3::lean_good(const uint8_t *chain)
+{
+	auto it = m_lean.find(chain);
+	if (it == m_lean.end()) return false;
+	LeanState &s = it->second;
+	if (s.c->top && !m_lean_high.empty())
+	{
+		const std::vector<uint32_t> high = std::move(m_lean_high);
+		m_lean_high.clear();
+		for (uint32_t page : high) code_page_written(page);
+	}
+	if (s.state == 0)
+	{
+		bool good = lean_ram != nullptr && !user_check;
+		for (uint32_t n = 0; n < s.c->parts && good; n++)
+		{
+			const LeanChunk &k = s.c[n];
+			for (uint32_t i = 0; i < k.words && good; i++)
+			{
+				uint32_t w;
+				if (!fetch(k.pc + 4 * i, w) || w != k.code[i]) good = false;
+			}
+			for (const auto &h : m_pc_hooks)
+				if (h.first - k.pc < 4 * k.words && std::find(s.c->hooks, s.c->hooks + s.c->nhooks, h.first) == s.c->hooks + s.c->nhooks) good = false;
+		}
+		s.state = good ? 1 : -1;
+		for (uint32_t n = 0; n < s.c->parts && good; n++)
+		{
+			const LeanChunk &k = s.c[n];
+			for (uint32_t i = 0; i < k.words; i++)
+			{
+				uint32_t pa;
+				if (i && ((k.pc + 4 * i) & 0xfff)) continue;   // (once a page)
+				if (!translate_fetch(k.pc + 4 * i, pa)) continue;
+				const uint32_t page = pa >> 12;
+				m_page_lean[page].push_back(chain);
+				if (wfast[page]) { m_wfast_saved[page] = wfast[page]; wfast[page] = nullptr; fast_ppage(page); lean_protected(page); }
+			}
+		}
+	}
+	return s.state > 0;
+}
+
+// a chunk to be looked at again: its blocks' slots go, too
+void Mips3::lean_unknown(LeanState &s)
+{
+	if (s.state == 0) return;
+	s.state = 0;
+	for (uint32_t n = 0; n < s.c->parts; n++)
+		for (uint32_t i = 0; i < s.c[n].words; i++)
+		{
+			const uint32_t bpc = s.c[n].pc + 4 * i;
+			FastSlot &slot = m_fast[(bpc >> 2) & (kFastSlots - 1)];
+			if ((slot.pc & ~3u) == bpc) slot = FastSlot{ ~0u, nullptr };
+		}
+	lean_recheck = 1;
+}
+
+// The run loop of the lean blocks at the board's own clock: what run() does for each block, less what only the overclock
+// and the other generator's blocks need.
+void Mips3::run_lean()
+{
+	while (icount >= 0)
+	{
+		uint32_t at = pc;
+		const FastSlot *slot = &m_fast[(at >> 2) & (kFastSlots - 1)];
+		uint32_t tag = slot->pc ^ at;
+		block_fn f = slot->fn;
+		if (MIPS_EXPECT(tag != 0 || (at & 3), 0))   // (a block not looked up yet, one with a hook or the bias, a jump to an odd address)
+		{
+			// (the hook first: it may change pc, and memory)
+			if ((m_hook_bits >> ((at >> 2) & 63)) & 1)
+			{
+				auto h = m_pc_hooks.find(at);
+				if (h != m_pc_hooks.end()) { h->second(*this); at = pc; slot = &m_fast[(at >> 2) & (kFastSlots - 1)]; }
+			}
+			f = find_block(at);
+			tag = f ? (slot->pc ^ at) & SLOT_LOOSE : 0;
+		}
+		if (MIPS_EXPECT(f != nullptr, 1))
+		{
+			lean_bias = tag ? kLeanBias : 0;
+			lean_recheck = 0;
+			lean_pre = 0;
+			f(*this);
+			if (MIPS_EXPECT(resume != 0, 0))
+			{
+				const uint32_t how = resume & 3;
+				const int done = int(resume >> 2);
+				resume = 0;
+				side_exits++;
+				if (how == 2) interpret_delay_slot(done); else interpret_block(done);
+			}
+		}
+		else
+		{
+			if (!stopped_reason.empty()) { icount = -1; break; }
+			if (on_block_start) on_block_start(at);
+			interpret_block();
+		}
+		if (MIPS_EXPECT(checkints, 0)) { checkints = false; check_irqs(); }
+	}
+	block_before = icount;
 }
 
 std::vector<std::pair<uintptr_t, uint32_t>> Mips3::chunk_functions() const
@@ -703,7 +855,7 @@ bool Mips3::check_block(BlockRef &ref)
 				const uint32_t page = pa >> 12;
 				auto &list = m_page_blocks[page];
 				if (list.empty() || list.back() != b.pc) list.push_back(b.pc);
-				if (wfast[page]) { m_wfast_saved[page] = wfast[page]; wfast[page] = nullptr; fast_ppage(page); }
+				if (wfast[page]) { m_wfast_saved[page] = wfast[page]; wfast[page] = nullptr; fast_ppage(page); lean_protected(page); }
 			}
 	}
 	return ref.state > 0;
@@ -713,7 +865,8 @@ block_fn Mips3::find_block(uint32_t bpc)
 {
 	if (m_blocks.empty()) return nullptr;
 	FastSlot &slot = m_fast[(bpc >> 2) & (kFastSlots - 1)];
-	if (slot.pc == bpc) return slot.fn;
+	if ((slot.pc & ~3u) == bpc) return slot.fn;
+	if (!m_lean.empty() && (!lean_ram || user_check)) return nullptr;   // (interpreted: a lean block knows neither)
 	auto it = m_blocks.find(bpc);
 	if (it == m_blocks.end())
 	{
@@ -740,6 +893,11 @@ block_fn Mips3::find_block(uint32_t bpc)
 		}
 		return nullptr;
 	}
+	if (!m_lean.empty())
+	{
+		slot = FastSlot{ bpc | (found->chain && lean_good(found->chain) ? 0u : uint32_t(SLOT_LOOSE)) | (m_pc_hooks.count(bpc) ? uint32_t(SLOT_HOOK) : 0u), found->fn };
+		return found->fn;
+	}
 	slot = FastSlot{ bpc, found->fn };
 	// (from now on a branch to it inside its chunk needs no run loop; not with a hook there: the run loop calls it)
 	if (found->chain && s_chain_owner == this && !m_pc_hooks.count(bpc)) *found->chain = 1;
@@ -753,11 +911,23 @@ void Mips3::clear_fast_maps()
 	for (auto &b : m_blocks) b.second.state = 0;
 	for (BlockRef &b : m_alt) b.state = 0;
 	unchain_all();
+	for (auto &l : m_lean) l.second.state = 0;
+	m_page_lean.clear();
+	m_lean_high.clear();
+	lean_ram = nullptr;
+	lean_recheck = 1;
 	clear_fast_slots();
 }
 
 void Mips3::code_page_written(uint32_t ppage)
 {
+	if (auto l = m_page_lean.find(ppage); l != m_page_lean.end())
+	{
+		for (const uint8_t *c : l->second) lean_unknown(m_lean[c]);
+		m_page_lean.erase(l);
+		lean_recheck = 1;
+		if (m_page_blocks.find(ppage) == m_page_blocks.end() && m_wfast_saved[ppage]) { wfast[ppage] = m_wfast_saved[ppage]; m_wfast_saved[ppage] = nullptr; fast_ppage(ppage); }
+	}
 	auto it = m_page_blocks.find(ppage);
 	if (it == m_page_blocks.end()) return;
 	for (uint32_t bpc : it->second)
@@ -770,7 +940,7 @@ void Mips3::code_page_written(uint32_t ppage)
 				if (ref->b->chain && s_chain_owner == this) *ref->b->chain = 0;
 			}
 		FastSlot &slot = m_fast[(bpc >> 2) & (kFastSlots - 1)];
-		if (slot.pc == bpc) slot = FastSlot{ ~0u, nullptr };
+		if ((slot.pc & ~3u) == bpc) slot = FastSlot{ ~0u, nullptr };
 	}
 	m_page_blocks.erase(it);
 	if (m_wfast_saved[ppage]) { wfast[ppage] = m_wfast_saved[ppage]; m_wfast_saved[ppage] = nullptr; fast_ppage(ppage); }

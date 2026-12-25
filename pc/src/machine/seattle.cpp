@@ -417,6 +417,17 @@ Seattle::Seattle()
 	m_cpu->attach(*m_sched, *m_exec);
 	m_cpu->bus.read32 = [this](uint32_t a, uint32_t m) { return bus_read(a, m); };
 	m_cpu->bus.write32 = [this](uint32_t a, uint32_t d, uint32_t m) { bus_write(a, d, m); };
+	m_cpu->lean_write = [](void *self, uint32_t a, uint32_t d, uint32_t m) { 
+		Seattle &s = *static_cast<Seattle *>(self);
+		if (const uint32_t off = a - s.m_vd_window; off < 0x1000000u)
+		{
+			if (voodoo_thread_port *p = s.m_vd_port; p && m == 0xffffffffu && p->post(off >> 2, d)) return;
+			s.m_voodoo->write(off >> 2, d, m);
+			return;
+		}
+		s.bus_write(a, d, m);
+	};
+	m_cpu->lean_write_ctx = this;
 
 	// GT64010 timers and DMA
 	for (int i = 0; i < 4; i++)
@@ -442,7 +453,8 @@ Seattle::Seattle()
 	m_voodoo->stall_cb = [this](int s) { pci_stall(s); };
 	m_voodoo->frame_cb = [this]() {
 		int w = 0, h = 0;
-		if (m_voodoo->screen_update(m_frame.data(), FRAME_STRIDE, w, h))
+		if (!m_voodoo->picture()) m_shown = true;
+		else if (m_voodoo->screen_update(m_frame.data(), FRAME_STRIDE, w, h))
 		{
 			m_frame_w = std::min(w, FRAME_STRIDE);
 			m_frame_h = std::min(h, 1024);
@@ -470,7 +482,7 @@ Seattle::Seattle()
 	m_link_timer->adjust(msched::attotime::from_msec(1), 0, msched::attotime::from_msec(1));
 }
 
-Seattle::~Seattle() = default;
+Seattle::~Seattle() { m_snd_ring.reset(); }   // (before the board it runs)
 
 // ---- loading ---------------------------------------------------------------------------------------------------------
 
@@ -535,12 +547,37 @@ bool Seattle::load(const std::string &zip_path, const std::string &chd_path, con
 	m_dcs = std::make_unique<Dcs2>(m_dcs_rom.data(), m_dcs_rom.size(), Dcs2::Variant::Ram2115);
 	m_dcs->polling_offset = 0x39c0;
 	m_dcs->fifo_watchdog = true;
+	if (sound_split)
+	{
+		m_snd_sched = std::make_unique<msched::scheduler>();
+		m_dcs->attach(*m_snd_sched, *m_exec);
+		m_dcs->host_apart();
+		m_snd_stop = m_snd_sched->timer_alloc([this](int32_t) {
+			const uint32_t d = m_snd_item.data;
+			switch (m_snd_item.kind)
+			{
+			case SND_STEP: break;
+			case SND_RESET: m_dcs->reset_w(int(d)); break;
+			case SND_DATA: m_dcs->data_w(uint16_t(d)); break;
+			case SND_READ: m_dcs->data_r(); break;
+			case SND_ACK: m_dcs->ack_w(); break;
+			case SND_FIFO: m_snd_board_put++; m_fifo[m_fifo_in++ % FIFO_SIZE] = uint16_t(d); m_fifo_bytes++; m_dcs->fifo_notify(int(m_fifo_bytes), FIFO_SIZE); break;
+			case SND_FIFO_RESET: m_fifo_in = m_fifo_out = m_fifo_bytes = 0; m_force_fifo_full = 0; m_snd_board_taken = m_snd_board_put; break;
+			default: break;
+			}
+			m_snd_stopped = true;
+		});
+		m_snd_timer = m_sched->timer_alloc([this](int32_t) { snd_step(); });
+		m_snd_timer->adjust(msched::attotime::from_usec(kSoundStep), 0, msched::attotime::from_usec(kSoundStep));
+		if (sound_split == 2) m_snd_ring = std::make_unique<RingWorker<SndItem>>(1u << 12, sound_core, [this](const SndItem &it) { snd_run(it); }, 32, 2000000);
+	}
+	else
 	m_dcs->attach(*m_sched, *m_exec);
 	m_dcs->on_audio = [this](const int16_t *s, int n, double rate) { if (on_audio) on_audio(s, n, rate); };
-	m_dcs->on_output_full = [this](int s) { if (s) m_io_sound_irq |= 0x0040; else m_io_sound_irq &= ~0x0040; ioasic_update_irq(); };
-	m_dcs->on_input_empty = [this](int s) { if (s) m_io_sound_irq |= 0x0080; else m_io_sound_irq &= ~0x0080; ioasic_update_irq(); };
+	m_dcs->on_output_full = [this](int s) { if (sound_split) { if (s) m_snd_board_irq |= 0x0040; else m_snd_board_irq &= ~0x0040; return; } if (s) m_io_sound_irq |= 0x0040; else m_io_sound_irq &= ~0x0040; ioasic_update_irq(); };
+	m_dcs->on_input_empty = [this](int s) { if (sound_split) { if (s) m_snd_board_irq |= 0x0080; else m_snd_board_irq &= ~0x0080; return; } if (s) m_io_sound_irq |= 0x0080; else m_io_sound_irq &= ~0x0080; ioasic_update_irq(); };
 	m_dcs->fifo_status_r = [this]() {
-		uint16_t r = ioasic_fifo_status();
+		uint16_t r = ioasic_fifo_status(m_fifo_bytes);
 		// MAME's kludge: the DCS reads the status within 16 instructions of the read that emptied the FIFO
 		if (m_fifo_force_empty_pc)
 		{
@@ -561,13 +598,13 @@ bool Seattle::load(const std::string &zip_path, const std::string &chd_path, con
 	m_cpu->add_pc_hook(kNetRetry, [this](mips::Mips3 &) { if (link.active() && ram32(kNetRetry) == kNetRetryWord) hook_net_retry(); });
 	m_cpu->add_pc_hook(kDrawCarEnd, [this](mips::Mips3 &) { m_car_drawn = false; });
 	m_cpu->add_pc_hook(kCopyLoop, [this](mips::Mips3 &) { hook_copy_loop(); });
-	m_cpu->add_pc_hook(kTriArea, [this](mips::Mips3 &) { if (no_lod && ram32(kTriArea) == kTriAreaWord) hook_small_triangle(1.0f); });
-	m_cpu->add_pc_hook(kTriAreaNeg, [this](mips::Mips3 &) { if (no_lod && ram32(kTriAreaNeg) == kTriAreaNegWord) hook_small_triangle(-1.0f); });
-	m_cpu->add_pc_hook(kCarPose, [this](mips::Mips3 &) { hook_car_pose(); });
-	m_cpu->add_pc_hook(kCorners1, [this](mips::Mips3 &) { if (ram32(kCorners1) == kCorners1Word) hook_fine_corners(12); });
-	m_cpu->add_pc_hook(kCorners2, [this](mips::Mips3 &) { if (ram32(kCorners2) == kCorners2Word) hook_fine_corners(22); });
+	m_cpu->add_pc_hook(kTriArea, [this](mips::Mips3 &) { if (no_lod && ram32(kTriArea) == kTriAreaWord) hook_small_triangle(1.0f); }, true);
+	m_cpu->add_pc_hook(kTriAreaNeg, [this](mips::Mips3 &) { if (no_lod && ram32(kTriAreaNeg) == kTriAreaNegWord) hook_small_triangle(-1.0f); }, true);
+	m_cpu->add_pc_hook(kCarPose, [this](mips::Mips3 &) { hook_car_pose(); }, true);
+	m_cpu->add_pc_hook(kCorners1, [this](mips::Mips3 &) { if (ram32(kCorners1) == kCorners1Word) hook_fine_corners(12); }, true);
+	m_cpu->add_pc_hook(kCorners2, [this](mips::Mips3 &) { if (ram32(kCorners2) == kCorners2Word) hook_fine_corners(22); }, true);
 	for (uint32_t at : kClipped)
-		m_cpu->add_pc_hook(at, [this, at](mips::Mips3 &) { if (ram32(at) == kClippedWord) hook_fine_clipped(); });
+		m_cpu->add_pc_hook(at, [this, at](mips::Mips3 &) { if (ram32(at) == kClippedWord) hook_fine_clipped(); }, true);
 	return true;
 }
 
@@ -618,7 +655,8 @@ void Seattle::reset()
 	// seattle_state::machine_reset
 	m_vblank_state = 0; m_vblank_irq_num = 0; m_interrupt_config = 0; m_interrupt_enable = 0;
 	m_wheel_force = 0; m_wheel_offset = 0; m_wheel_calibrated = false;
-	if (m_dcs) { m_dcs->reset_w(0); m_dcs->reset_w(1); }
+	if (sound_split) { snd_post(SND_RESET, 0); snd_post(SND_RESET, 1); snd_catch_up(); }
+	else if (m_dcs) { m_dcs->reset_w(0); m_dcs->reset_w(1); }
 	m_widget_ethernet_addr = 0; m_widget_irq_mask = 0;   // widget_reset (the IRQ number stays)
 	m_link_rx.clear(); m_link_partial.clear(); m_link_answer.clear();
 	m_start_button = StartButton::Free; m_start_given = 0;
@@ -674,6 +712,7 @@ double Seattle::refresh_hz() const { return m_voodoo->screen_timing().refresh_hz
 
 bool Seattle::run_frame()
 {
+	m_vd_port = m_voodoo->thread_port();
 	// the board's speed while a race runs: four times for a picture every frame, else twice with a change on (seattle.h
 	// full_rate, auto_overclock, racing)
 	const bool race = enhancements_supported() && racing();
@@ -683,6 +722,7 @@ bool Seattle::run_frame()
 	m_voodoo->set_pixel_time(512, m_cpu->overclock_q4 > 4 ? 512 + 2 * uint32_t(m_wide_columns) : 512);
 	// (a picture every frame, full_rate: the Voodoo as much faster as the CPU)
 	m_voodoo->set_work_time(1, m_cpu->overclock_q4 == 16 ? 4 : 1);
+	m_cpu->hooks_idle = !no_lod && m_cpu->overclock_q4 != 16;   // (the hooks that are for those two alone)
 	m_frame_done = false;
 	const msched::attotime limit = m_sched->time() + msched::attotime::from_msec(250);
 	while (!m_frame_done && m_cpu->stopped_reason.empty())
@@ -1075,6 +1115,7 @@ uint32_t Seattle::bus_read(uint32_t pa, uint32_t mask)
 void Seattle::bus_write(uint32_t pa, uint32_t data, uint32_t mask)
 {
 	pa &= ~3u;
+	m_vd_window = ~0u;
 	if (m_win_mem1.contains(pa)) { pci_mem_write(pa, data, mask); return; }
 	if (m_win_mem0.contains(pa))
 	{
@@ -1106,6 +1147,7 @@ void Seattle::bus_write(uint32_t pa, uint32_t data, uint32_t mask)
 
 void Seattle::pci_stall(int state)
 {
+	m_vd_window = ~0u;
 	if (state == 0 && m_pci_stall_state == 1)
 	{
 		m_retry_count = 0;
@@ -1147,7 +1189,7 @@ void Seattle::pci_mem_write(uint32_t addr, uint32_t data, uint32_t mask)
 	if ((m_vd_pci.command & 2) && m_vd_bar0 < 0xfffffffcu)
 	{
 		const uint32_t base = m_vd_bar0 & ~0xffffffu;
-		if (addr - base < 0x1000000u) { m_vd_writes[std::min<uint32_t>((addr - base) >> 22, 3)]++; m_voodoo->write((addr - base) >> 2, data, mask); return; }
+		if (addr - base < 0x1000000u) { m_vd_writes[std::min<uint32_t>((addr - base) >> 22, 3)]++; m_voodoo->write((addr - base) >> 2, data, mask); if (!m_pci_stall_state) m_vd_window = base; return; }
 	}
 	for (int i = 0; i < 4; i++)
 		if (m_win_ras[i].contains(addr))
@@ -1971,18 +2013,24 @@ void Seattle::ioasic_reset()
 	// midway_serial_pic_device::reset_w(1): the first PIC's index and status (not the PIC2's latch)
 }
 
-uint16_t Seattle::ioasic_fifo_status() const
+uint16_t Seattle::ioasic_fifo_status(uint32_t bytes) const
 {
 	uint16_t r = 0;
-	if (m_fifo_bytes == 0 && !m_force_fifo_full) r |= 0x08;
-	if (m_fifo_bytes >= FIFO_SIZE / 2) r |= 0x10;
-	if (m_fifo_bytes >= FIFO_SIZE || m_force_fifo_full) r |= 0x20;
+	if (bytes == 0 && !m_force_fifo_full) r |= 0x08;
+	if (bytes >= FIFO_SIZE / 2) r |= 0x10;
+	if (bytes >= FIFO_SIZE || m_force_fifo_full) r |= 0x20;
 	return r;
 }
 
 void Seattle::ioasic_fifo_reset(int state)
 {
-	if (state)
+	if (state && sound_split)
+	{
+		snd_post(SND_FIFO_RESET);
+		m_snd_v.taken = m_snd_put; m_snd_fifo_step = m_snd_step;
+		ioasic_update_irq();
+	}
+	else if (state)
 	{
 		m_fifo_in = m_fifo_out = m_fifo_bytes = 0;
 		m_force_fifo_full = 0;
@@ -1992,6 +2040,12 @@ void Seattle::ioasic_fifo_reset(int state)
 
 void Seattle::ioasic_fifo_w(uint16_t data)
 {
+	if (sound_split)
+	{
+		if (snd_fifo_bytes() < uint32_t(FIFO_SIZE)) { snd_post(SND_FIFO, data); m_snd_put++; }
+		if (!m_snd_ahead) snd_catch_up(); else ioasic_update_irq();
+		return;
+	}
 	if (m_fifo_bytes < uint32_t(FIFO_SIZE))
 	{
 		m_fifo[m_fifo_in++ % FIFO_SIZE] = data;
@@ -2009,7 +2063,7 @@ uint16_t Seattle::ioasic_fifo_r()
 		r = m_fifo[m_fifo_out];
 		m_fifo_out = (m_fifo_out + 1) % FIFO_SIZE;
 		m_fifo_bytes--;
-		ioasic_update_irq();
+		if (sound_split) m_snd_board_taken++; else ioasic_update_irq();
 		if (m_fifo_bytes == 0 && m_dcs) m_fifo_force_empty_pc = m_dcs->cpu_debug().pc();
 	}
 	return r;
@@ -2020,7 +2074,7 @@ void Seattle::ioasic_update_irq()
 	uint16_t bits = 0x2000;
 	bits |= m_io_sound_irq & 0xff;
 	bits |= m_io_reg[IOASIC_UARTIN] & 0x3f00;
-	if (ioasic_fifo_status() & 8) bits |= 0x0008;
+	if (ioasic_fifo_status(sound_split ? snd_fifo_bytes() : m_fifo_bytes) & 8) bits |= 0x0008;
 	if (bits) bits |= 0x0001;
 	m_io_reg[IOASIC_INTSTAT] = bits;
 	const int st = ((m_io_reg[IOASIC_INTCTL] & 1) && (m_io_reg[IOASIC_INTSTAT] & m_io_reg[IOASIC_INTCTL] & 0x3ffe)) ? 1 : 0;
@@ -2053,11 +2107,26 @@ uint32_t Seattle::ioasic_r(uint32_t off)
 		ioasic_update_irq();
 		break;
 	case IOASIC_SOUNDSTAT:
+		if (sound_split)
+		{
+			if (!m_snd_ahead) snd_catch_up();
+			result = (((m_snd_v.latch >> 4) ^ 0x40) & 0x00c0) | (ioasic_fifo_status(snd_fifo_bytes()) & 0x0038) | (m_snd_v.data2 & 0xff00);
+			break;
+		}
 		result = m_dcs ? m_dcs->ioasic_soundstat() : 0x48;
 		break;
 	case IOASIC_SOUNDIN:
 		result = 0;
-		if (m_dcs) { result = m_dcs->data_r(); m_dcs->ack_w(); }   // (auto_ack)
+		if (sound_split)
+		{
+			if (!m_snd_ahead) snd_catch_up();
+			if (m_snd_v.latch & 0x400) m_exec->eat_cycles(4444);   // (Dcs2::data_r)
+			result = m_snd_v.out;
+			snd_post(SND_READ); snd_post(SND_ACK);
+			m_snd_v.irq &= ~0x40; m_snd_v.latch |= 0x400; m_snd_out_step = m_snd_step;
+			snd_irq();
+		}
+		else if (m_dcs) { result = m_dcs->data_r(); m_dcs->ack_w(); }   // (auto_ack)
 		if (trace_io) std::fprintf(stderr, "SND< %04X t=%.6f pc=%08X\n", result, m_sched->time().as_double(), m_cpu->pc);
 		break;
 	case IOASIC_PICIN: result = uint32_t(pic_read()) | (uint32_t(pic_status_r()) << 8); break;
@@ -2088,18 +2157,98 @@ void Seattle::ioasic_w(uint32_t off, uint32_t data, uint32_t mask)
 		ioasic_update_irq();
 		break;
 	case IOASIC_SOUNDCTL:
-		if (m_dcs) m_dcs->reset_w(newreg & 1);
+		if (sound_split) snd_post(SND_RESET, newreg & 1); else if (m_dcs) m_dcs->reset_w(newreg & 1);
 		ioasic_fifo_reset(~newreg & 4);
 		break;
 	case IOASIC_SOUNDOUT:
 		if (trace_io) std::fprintf(stderr, "SND> %04X t=%.6f pc=%08X\n", newreg & 0xffff, m_sched->time().as_double(), m_cpu->pc);
+		if (sound_split)
+		{
+			snd_post(SND_DATA, newreg & 0xffff);
+			if (!m_snd_ahead) { snd_catch_up(); break; }
+			m_snd_v.irq &= ~0x80; m_snd_v.latch &= ~0x800; m_snd_in_step = m_snd_step;
+			snd_irq();
+			break;
+		}
 		if (m_dcs) m_dcs->data_w(uint16_t(newreg));
 		break;
-	case IOASIC_SOUNDIN: if (m_dcs) m_dcs->ack_w(); break;
+	case IOASIC_SOUNDIN: if (sound_split) { snd_post(SND_ACK); m_snd_v.latch |= 0x400; m_snd_out_step = m_snd_step; } else if (m_dcs) m_dcs->ack_w(); break;
 	case IOASIC_PICOUT: pic_write(uint8_t(newreg)); break;
 	case IOASIC_INTCTL: ioasic_update_irq(); break;
 	default: break;
 	}
+}
+
+// ---- the sound board apart (sound_split) ---------------------------------------------------------------------------------
+
+void Seattle::snd_post(SndKind kind, uint32_t data)
+{
+	const SndItem it{ m_sched->time(), uint32_t(kind), data };
+	m_snd_count++;
+	if (m_snd_ring) m_snd_ring->push(it); else m_snd_queue.push_back(it);
+}
+
+// the board runs up to the item's time, then what it says is done to it
+void Seattle::snd_run(const SndItem &it)
+{
+	m_snd_item = it;
+	m_snd_stopped = false;
+	const msched::attotime now = m_snd_sched->time();
+	m_snd_stop->adjust(it.at > now ? it.at - now : msched::attotime::zero);
+	while (!m_snd_stopped) m_snd_sched->timeslice();
+	if (it.kind != SND_STEP) return;
+	SndState &s = m_snd_said[it.data & 3];
+	s.step = it.data; s.taken = m_snd_board_taken; s.irq = m_snd_board_irq;
+	s.latch = m_dcs->latch_control(); s.data2 = m_dcs->data2_r(); s.out = m_dcs->output_word();
+}
+
+void Seattle::snd_until(uint32_t mark)
+{
+	if (m_snd_ring) { m_snd_ring->wait(mark); return; }
+	while (!m_snd_queue.empty() && int32_t(mark - (m_snd_count - uint32_t(m_snd_queue.size()))) > 0)
+	{
+		const SndItem it = m_snd_queue.front();
+		m_snd_queue.pop_front();
+		snd_run(it);
+	}
+}
+
+void Seattle::snd_irq() { m_io_sound_irq = m_snd_v.irq; ioasic_update_irq(); }
+
+// what the board said at the end of a step; what the main CPU has done since then stands
+void Seattle::snd_adopt(const SndState &s)
+{
+	if (s.step >= m_snd_in_step) { m_snd_v.irq = (m_snd_v.irq & ~0x80) | (s.irq & 0x80); m_snd_v.latch = (m_snd_v.latch & ~0x800) | (s.latch & 0x800); }
+	if (s.step >= m_snd_out_step) { m_snd_v.irq = (m_snd_v.irq & ~0x40) | (s.irq & 0x40); m_snd_v.latch = (m_snd_v.latch & ~0x400) | (s.latch & 0x400); m_snd_v.out = s.out; }
+	if (s.step >= m_snd_fifo_step) m_snd_v.taken = s.taken;
+	m_snd_v.data2 = s.data2;
+	snd_irq();
+}
+
+void Seattle::snd_step()
+{
+	snd_post(SND_STEP, m_snd_step);
+	const uint32_t mark = m_snd_count, step = m_snd_step++;
+	if (m_snd_ring) m_snd_ring->flush();
+	if (m_snd_ahead) { snd_until(m_snd_mark); if (m_snd_said[(step - 1) & 3].step == step - 1) snd_adopt(m_snd_said[(step - 1) & 3]); }
+	else { snd_until(mark); snd_adopt(m_snd_said[step & 3]); }
+	m_snd_mark = mark;
+}
+
+// the board up to this moment, and its state seen now
+void Seattle::snd_catch_up()
+{
+	snd_post(SND_STEP, m_snd_step);
+	const uint32_t step = m_snd_step++;
+	m_snd_mark = m_snd_count;
+	snd_until(m_snd_mark);
+	snd_adopt(m_snd_said[step & 3]);
+}
+
+void Seattle::settle()
+{
+	m_voodoo->settle();
+	if (sound_split) snd_until(m_snd_count);
 }
 
 // ---- the I/O ASIC's PIC (midway_serial_pic2_device) ---------------------------------------------------------------------

@@ -5,6 +5,22 @@
 // by name with the word as a constant. Semantics and cycle counts as MAME's mips3.cpp (see mips3.h).
 #pragma once
 
+#if !defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
+#include <cstdint>
+static inline uint64_t _umul128(uint64_t a, uint64_t b, uint64_t *hi)
+{
+	const uint64_t al = uint32_t(a), ah = a >> 32, bl = uint32_t(b), bh = b >> 32;
+	const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, m = (ll >> 32) + uint32_t(lh) + uint32_t(hl);
+	*hi = ah * bh + (lh >> 32) + (hl >> 32) + (m >> 32);
+	return (m << 32) | uint32_t(ll);
+}
+static inline int64_t _mul128(int64_t a, int64_t b, int64_t *hi)
+{
+	uint64_t h; const uint64_t l = _umul128(uint64_t(a), uint64_t(b), &h);
+	*hi = int64_t(h - (a < 0 ? uint64_t(b) : 0) - (b < 0 ? uint64_t(a) : 0));
+	return int64_t(l);
+}
+#endif
 #include <cmath>
 #include "mips3.h"
 

@@ -325,6 +325,13 @@ more of itself; its attract mode with 3D begins after about 2100 frames.
   5400 frames: pictures, RAM in every frame, 1.14 million lines of sound and disk traffic identical; 0 blocks missing,
   0 instructions interpreted. 300,000 words of code, 304,000 beginnings, a module of 47 MB, about 2 minutes to make.
   Speed, 5400 frames: 61.3 s interpreted, 34.6 s with the module (the CPU's own time 51.9 s and 25.2 s).
+- **Lean code for 32-bit machines** (25 December 2026, an experiment, off unless asked for; results in docs/CALSPEED.md):
+  `RECOMP_LEAN=63` when generating (`mips3_recomp_lean.cpp`, run-time side `mips3_lean.h`). A sum of 1 registers in
+  local variables, 2 sign-extended values in 32 bits, 4 direct test for RAM, 8 accesses tested in groups, 16 blocks go on
+  to the next, 32 stack pointer tested once. `RECOMP_PROFILE=<file>` (lines "called address, return address, calls") puts
+  routines that call each other in one function, `RECOMP_GROUP` words at most (1200). `RECOMP_SNAP=<file>` keeps what
+  the recompiler's run found, `RECOMP_FROM=<file>` generates from it without the run. Modules made before this need
+  making again (the core's layout changed). Measuring: `RASTEROFF=<frame>`, `FRAMETIME=<every>`.
 
 ## Files
 

@@ -123,6 +123,9 @@ public:
 	void reset();
 
 	attotime local_time() const;
+	// local_time in two parts, the sum left to somebody else (a thread that works off what this device writes):
+	// base + cycles_to_attotime(cycles)
+	void time_parts(attotime &base, uint32_t &cycles) const { base = m_localtime; cycles = executing() ? uint32_t(m_cycles_running - *icountptr) : 0; }
 	attotime cycles_to_attotime(uint64_t cycles) const { return clocks_to_attotime(cycles * m_clocks_per_cycle); }
 	uint64_t attotime_to_cycles(const attotime &d) const { return attotime_to_clocks(d) / m_clocks_per_cycle; }
 	attotime clocks_to_attotime(uint64_t clocks) const;
@@ -223,5 +226,7 @@ private:
 	std::vector<std::unique_ptr<timer>> m_timer_storage;
 	std::vector<timer *> m_free_timers;
 };
+
+inline bool exec_device::executing() const { return m_scheduler.m_executing == this; }
 
 } // namespace msched

@@ -194,7 +194,6 @@ exec_device::exec_device(scheduler &s, uint32_t clock, uint32_t clocks_per_cycle
 		m_pulse_end[i] = s.timer_alloc([this, i](int32_t) { set_input_line(i, CLEAR); });
 }
 
-bool exec_device::executing() const { return m_scheduler.m_executing == this; }
 
 attotime exec_device::clocks_to_attotime(uint64_t clocks) const
 {

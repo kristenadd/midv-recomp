@@ -42,6 +42,7 @@
 #include "mips3_recomp.h"
 #include "mips3.h"
 #include "mips3_ops.h"
+#include "mips3_recomp_lean.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -58,6 +59,9 @@ static_assert(sizeof(Mips3RecompBlock) == sizeof(Mips3::Block) && offsetof(Mips3
               offsetof(Mips3RecompBlock, words) == offsetof(Mips3::Block, words) && offsetof(Mips3RecompBlock, code) == offsetof(Mips3::Block, code) &&
               offsetof(Mips3RecompBlock, fn) == offsetof(Mips3::Block, fn) && offsetof(Mips3RecompBlock, chain) == offsetof(Mips3::Block, chain),
               "Mips3RecompBlock is Mips3::Block");
+static_assert(sizeof(Mips3RecompChunk) == sizeof(Mips3::LeanChunk) && offsetof(Mips3RecompChunk, code) == offsetof(Mips3::LeanChunk, code) &&
+              offsetof(Mips3RecompChunk, chain) == offsetof(Mips3::LeanChunk, chain) && offsetof(Mips3RecompChunk, parts) == offsetof(Mips3::LeanChunk, parts),
+              "Mips3RecompChunk is Mips3::LeanChunk");
 
 namespace {
 
@@ -133,7 +137,7 @@ std::string mips3_recomp_layout_text()
 
 uint32_t mips3_recomp_layout()
 {
-	return hash32(mips3_recomp_layout_text() + std::to_string(MIPS3_RC_ABI) + "/" + std::to_string(sizeof(Mips3::Block)));
+	return hash32(mips3_recomp_layout_text() + std::to_string(MIPS3_RC_ABI) + "/" + std::to_string(32));
 }
 
 uint32_t mips3_recomp_hotspots(const Mips3 &cpu)
@@ -158,6 +162,7 @@ size_t mips3_recomp_attach(Mips3 &cpu, const std::string &version, std::string &
 		if (s->hotspots != mips3_recomp_hotspots(cpu)) { log = "the module of " + version + " was made for other hotspots of the machine"; return 0; }
 		*s->host = &kHost;
 		cpu.register_blocks(reinterpret_cast<const Mips3::Block *>(s->blocks), s->count);
+		if (s->nchunks) cpu.register_lean(reinterpret_cast<const Mips3::LeanChunk *>(s->chunks), s->nchunks, s->ram_size);
 		blocks += s->count;
 		sets++;
 	}
@@ -184,8 +189,9 @@ struct Mips3Recompiler::Impl
 	std::vector<uint32_t> scratch;
 	// the instructions whose memory access went to a device in the run (Mips3::on_slow_access)
 	std::unordered_set<uint32_t> slow;
-	void way_in(uint32_t va)
+	void way_in(uint32_t va, bool sure = true)
 	{
+		if (sure) strong.insert(va);
 		const int s = space_of(va);
 		if (s >= 0 && !(va & 3)) spaces[size_t(s)].way_in[(va - spaces[size_t(s)].va) >> 2] = 1;
 	}
@@ -196,7 +202,19 @@ struct Mips3Recompiler::Impl
 			if (va - spaces[i].va < spaces[i].size) return int(i);
 		return -1;
 	}
-	bool word(uint32_t va, uint32_t &op) const { return cpu.fetch(va, op); }
+	std::vector<std::vector<uint32_t>> held;   // (a snapshot's memory, by space: 2 values a word, there or not and what)
+	bool word(uint32_t va, uint32_t &op) const
+	{
+		if (held.empty()) return cpu.fetch(va, op);
+		const int s = space_of(va);
+		if (s < 0 || (va & 3)) return false;
+		const uint32_t *p = &held[size_t(s)][2 * ((va - spaces[size_t(s)].va) >> 2)];
+		op = p[1];
+		return p[0] != 0;
+	}
+	bool snapshot(const char *path, bool save);
+	std::unordered_set<uint32_t> strong;       // the ways in that are more than a number in memory that looks like an address
+	bool lean = false, lean_chain = false;
 	// a block's words as the interpreter takes them from memory now; false: no block there (no mapping, or no end)
 	bool block_words(uint32_t pc, std::vector<uint32_t> &out) const
 	{
@@ -239,8 +257,15 @@ struct Mips3Recompiler::Impl
 		uint32_t base;
 		std::vector<uint32_t> words;
 		std::vector<uint8_t> entry;   // per word: a block begins there - 1: with a way into the function, 2: left to the interpreter
+		std::vector<LeanPiece> pieces;   // (lean, with a profile: more than one; none: the words from base on)
+		uint32_t addr(size_t k) const
+		{
+			for (const LeanPiece &p : pieces) { if (k < p.words) return p.pc + 4 * uint32_t(k); k -= p.words; }
+			return base + 4 * uint32_t(k);
+		}
 	};
 	std::vector<Chunk> chunks_of_memory();
+	void group_by_calls(std::vector<Chunk> &chunks, const char *profile) const;
 };
 
 Mips3Recompiler::Mips3Recompiler(Mips3 &cpu) : m(std::make_unique<Impl>(cpu)) {}
@@ -255,6 +280,47 @@ void Mips3Recompiler::add_space(uint32_t va, uint32_t size)
 	s.way_in.assign(s.size / 4, 0);
 	m->spaces.push_back(std::move(s));
 }
+
+// What the run found - memory, the blocks seen, the instructions that went to a device - kept in a file or taken from one:
+// the generator can then be tried again without the run (development; RECOMP_SNAP, main_seattle_headless.cpp).
+bool Mips3Recompiler::Impl::snapshot(const char *path, bool save)
+{
+	FILE *f = std::fopen(path, save ? "wb" : "rb");
+	if (!f) return false;
+	bool ok = true;
+	auto put = [&](const void *p, size_t n) { ok = ok && std::fwrite(p, 1, n, f) == n; };
+	auto get = [&](void *p, size_t n) { ok = ok && std::fread(p, 1, n, f) == n; };
+	auto put32 = [&](uint32_t v) { put(&v, 4); };
+	auto get32 = [&]() { uint32_t v = 0; get(&v, 4); return v; };
+	if (save)
+	{
+		for (const Space &s : spaces)
+			for (uint32_t w = 0; w < s.size / 4; w++) { uint32_t op = 0; put32(word(s.va + 4 * w, op)); put32(op); }
+		put32(uint32_t(slow.size()));
+		for (uint32_t a : slow) put32(a);
+		put32(uint32_t(seen.size()));
+		for (const auto &e : seen)
+		{
+			put32(e.first); put32(uint32_t(e.second.size()));
+			for (const auto &v : e.second) { put32(uint32_t(v.size())); put(v.data(), 4 * v.size()); }
+		}
+	}
+	else
+	{
+		for (const Space &s : spaces) { held.emplace_back(s.size / 2); get(held.back().data(), 2 * size_t(s.size)); }
+		for (uint32_t n = get32(); ok && n; n--) slow.insert(get32());
+		for (uint32_t n = get32(); ok && n; n--)
+		{
+			const uint32_t pc = get32();
+			auto &e = seen[pc];
+			for (uint32_t k = get32(); ok && k; k--) { std::vector<uint32_t> v(get32()); get(v.data(), 4 * v.size()); e.push_back(std::move(v)); }
+		}
+	}
+	std::fclose(f);
+	return ok;
+}
+
+bool Mips3Recompiler::load(const char *path) { return m->snapshot(path, false); }
 
 void Mips3Recompiler::collect()
 {
@@ -422,7 +488,7 @@ void Mips3Recompiler::Impl::find_code()
 		{
 			uint32_t op;
 			if (!word(s.va + 4 * w, op)) continue;
-			if (in_hull(op)) way_in(op);   // (an address in memory)
+			if (in_hull(op)) way_in(op, false);   // (an address in memory)
 			if (!s.code[w]) continue;
 			const uint32_t pc = s.va + 4 * w;
 			if (w == 0 || !s.code[w - 1]) way_in(pc);
@@ -442,7 +508,7 @@ void Mips3Recompiler::Impl::find_code()
 					if (!word(s.va + 4 * (w + k), o2)) break;
 					const Op d = decode(o2);
 					if ((d == Op::addiu || d == Op::ori) && ((o2 >> 21) & 31) == reg)
-						way_in(d == Op::addiu ? hi + uint32_t(int32_t(int16_t(o2))) : hi | (o2 & 0xffff));
+						way_in(d == Op::addiu ? hi + uint32_t(int32_t(int16_t(o2))) : hi | (o2 & 0xffff), false);
 					if (((o2 >> 16) & 31) == reg && d != Op::sw && d != Op::sh && d != Op::sb && d != Op::sd) break;
 				}
 			}
@@ -516,7 +582,8 @@ std::vector<Mips3Recompiler::Impl::Chunk> Mips3Recompiler::Impl::chunks_of_memor
 			while (from < run)
 			{
 				size_t to = std::min(run, from + kChunk);
-				if (to < run)
+				if (lean_chain) to = lean_cut(words, run, from);
+				else if (to < run)
 					for (size_t t = to; t > from + kChunk / 2; t--)
 						if (t >= 2 && branchy(flow_of(words[t - 2]))) { to = t; break; }
 				Chunk c;
@@ -534,6 +601,147 @@ std::vector<Mips3Recompiler::Impl::Chunk> Mips3Recompiler::Impl::chunks_of_memor
 		}
 	}
 	return out;
+}
+
+// The lean chunks again, by who calls whom: a profile (lines of "called address, return address, calls", hexadecimal and
+// decimal, from a run) says which routines go together. The routines it names leave their chunks and are put together,
+// the busiest pairs first, up to kMost words; a small routine called from several such functions is copied into each
+// (its own function stays the one the run loop knows).
+void Mips3Recompiler::Impl::group_by_calls(std::vector<Chunk> &chunks, const char *profile) const
+{
+	const size_t kMost = std::getenv("RECOMP_GROUP") ? size_t(std::atoi(std::getenv("RECOMP_GROUP"))) : 1200;
+	constexpr size_t kCopy = 250, kCopies = 1400;
+	struct Edge { uint32_t to, from; uint64_t n; };
+	std::vector<Edge> edges;
+	uint64_t all = 0;
+	if (FILE *f = std::fopen(profile, "r"))
+	{
+		unsigned to, ra; unsigned long long n;
+		while (std::fscanf(f, "%x %x %llu", &to, &ra, &n) == 3) { edges.push_back({ to, ra, n }); all += n; }
+		std::fclose(f);
+	}
+	else { std::fprintf(stderr, "recompiler: no profile %s\n", profile); return; }
+	// where routines begin: what the code or the profile calls
+	std::unordered_set<uint32_t> called;
+	std::unordered_map<uint32_t, std::pair<size_t, size_t>> where;   // a word -> its chunk and place (not the words after the chunk's own beginnings)
+	auto call_at = [&](uint32_t pc) {
+		auto it = where.find(pc);
+		if (it == where.end()) return false;
+		const Op o = decode(chunks[it->second.first].words[it->second.second]);
+		return o == Op::jal || o == Op::jalr;
+	};
+	for (size_t i = 0; i < chunks.size(); i++)
+		for (size_t k = 0; k < chunks[i].words.size(); k++)
+		{
+			const uint32_t pc = chunks[i].base + 4 * uint32_t(k), op = chunks[i].words[k];
+			if (chunks[i].entry[k]) where[pc] = { i, k };
+			if (decode(op) == Op::jal) called.insert(((pc + 4) & 0xf0000000u) | (M_LIMM << 2));
+		}
+	std::vector<Edge> calls;
+	for (const Edge &e : edges) if (where.count(e.to) && call_at(e.from - 8) && (called.count(e.to) || decode(chunks[where[e.from - 8].first].words[where[e.from - 8].second]) == Op::jalr)) { called.insert(e.to); calls.push_back(e); }
+	std::sort(calls.begin(), calls.end(), [](const Edge &a, const Edge &b) { return a.n != b.n ? a.n > b.n : a.to != b.to ? a.to < b.to : a.from < b.from; });
+	// the chunks' routines
+	struct Routine { size_t chunk, from, to; int group = -1; };
+	std::vector<Routine> routine;
+	std::unordered_map<uint32_t, int> of;   // a word -> its routine
+	for (size_t i = 0; i < chunks.size(); i++)
+	{
+		const std::vector<uint32_t> &w = chunks[i].words;
+		const size_t len = w.size();
+		std::vector<int> cross(len + 2, 0);
+		for (size_t k = 0; k < len; k++)
+		{
+			const uint32_t op = w[k];
+			const Flow f = flow_of(op);
+			int64_t to;
+			if (f == Flow::branch || f == Flow::branch_likely) to = int64_t(k) + 1 + M_SIMM;
+			else if (decode(op) == Op::j) to = (int64_t((chunks[i].base & 0xf0000000u) | (M_LIMM << 2)) - int64_t(chunks[i].base)) / 4;
+			else continue;
+			if (to < 0 || to >= int64_t(len)) continue;
+			const int64_t a = std::min<int64_t>(int64_t(k), to), b = std::max<int64_t>(int64_t(k) + 1, to);
+			cross[size_t(a + 1)]++; cross[size_t(b) + 1]--;
+		}
+		size_t from = 0; int n = 0;
+		auto add = [&](size_t to) { routine.push_back({ i, from, to }); for (size_t k = from; k < to; k++) if (chunks[i].entry[k]) of[chunks[i].base + 4 * uint32_t(k)] = int(routine.size() - 1); from = to; };
+		for (size_t t = 0; t < len; t++)
+		{
+			n += cross[t];
+			if (!t || n || !chunks[i].entry[t] || !called.count(chunks[i].base + 4 * uint32_t(t))) continue;
+			size_t b = t;   // (the filling between routines goes to the one before)
+			while (b > from + 2 && w[b - 1] == 0 && !branchy(flow_of(w[b - 2]))) b--;
+			if (b < from + 2) continue;
+			const Op o = decode(w[b - 2]);
+			if (o == Op::jr || o == Op::j) add(t);
+		}
+		add(len);
+	}
+	auto size_of = [&](int r) { return routine[size_t(r)].to - routine[size_t(r)].from; };
+	struct Group { std::vector<int> own, copies; size_t words = 0, copied = 0; };
+	std::vector<Group> group;
+	auto group_of = [&](int r) {
+		if (routine[size_t(r)].group < 0) { routine[size_t(r)].group = int(group.size()); group.push_back({ { r }, {}, size_of(r), 0 }); }
+		return routine[size_t(r)].group;
+	};
+	uint64_t inside = 0;
+	for (const Edge &e : calls)
+	{
+		if (e.n * 5000 < all) break;
+		const auto a = of.find(e.from - 8), b = of.find(e.to);
+		if (a == of.end() || b == of.end()) continue;
+		const int ga = group_of(a->second), gb = group_of(b->second);
+		if (ga == gb) { inside += e.n; continue; }
+		Group &A = group[size_t(ga)], &B = group[size_t(gb)];
+		if (std::find(A.copies.begin(), A.copies.end(), b->second) != A.copies.end()) { inside += e.n; continue; }
+		if (A.words + B.words + A.copied + B.copied <= kMost)
+		{
+			for (int r : B.own) { routine[size_t(r)].group = ga; A.own.push_back(r); }
+			for (int r : B.copies) if (std::find(A.copies.begin(), A.copies.end(), r) == A.copies.end()) A.copies.push_back(r);
+			A.words += B.words;
+			A.copies.erase(std::remove_if(A.copies.begin(), A.copies.end(), [&](int r) { return routine[size_t(r)].group == ga; }), A.copies.end());
+			A.copied = 0; for (int r : A.copies) A.copied += size_of(r);
+			B = Group();
+			inside += e.n;
+		}
+		else if (size_of(b->second) <= kCopy && A.copied + size_of(b->second) <= kCopies) { A.copies.push_back(b->second); A.copied += size_of(b->second); inside += e.n; }
+	}
+	// the chunks: the groups, then what is left of the old ones
+	std::vector<Chunk> out;
+	auto put = [&](Chunk &c, int r, bool copy) {
+		const Routine &q = routine[size_t(r)];
+		const Chunk &o = chunks[q.chunk];
+		const uint32_t pc = o.base + 4 * uint32_t(q.from);
+		if (c.words.empty()) c.base = pc;
+		c.pieces.push_back({ pc, uint32_t(q.to - q.from) });
+		for (size_t k = q.from; k < q.to; k++) { c.words.push_back(o.words[k]); c.entry.push_back(!copy ? o.entry[k] : o.entry[k] == 1 ? 3 : 0); }
+	};
+	size_t groups = 0;
+	for (Group &g : group)
+	{
+		if (g.own.size() + g.copies.size() < 2) { for (int r : g.own) routine[size_t(r)].group = -1; continue; }
+		std::sort(g.own.begin(), g.own.end());
+		Chunk c;
+		for (int r : g.own) put(c, r, false);
+		for (int r : g.copies) put(c, r, true);
+		out.push_back(std::move(c));
+		groups++;
+	}
+	for (size_t r = 0; r < routine.size();)
+	{
+		size_t e = r;
+		Chunk c;
+		for (; e < routine.size() && routine[e].chunk == routine[r].chunk; e++) if (routine[e].group < 0) put(c, int(e), false);
+		if (!c.words.empty())
+		{
+			// (neighbours are one piece again)
+			std::vector<LeanPiece> p;
+			for (const LeanPiece &q : c.pieces) if (!p.empty() && p.back().pc + 4 * p.back().words == q.pc) p.back().words += q.words; else p.push_back(q);
+			c.pieces = p;
+			out.push_back(std::move(c));
+		}
+		r = e;
+	}
+	std::fprintf(stderr, "recompiler: profile: %zu functions of routines that call each other; they hold %.1f %% of the profile's %llu calls from outside\n", groups, 100.0 * double(inside) / double(std::max<uint64_t>(all, 1)), (unsigned long long)all);
+	chunks = std::move(out);
 }
 
 namespace {
@@ -677,13 +885,18 @@ void emit_chunk(std::string &o, std::string &table, size_t words_at, const Mips3
 bool Mips3Recompiler::write(const char *path, const char *name, int parts)
 {
 	Impl &I = *m;
+	if (const char *snap = std::getenv("RECOMP_SNAP"); snap && I.held.empty() && !I.snapshot(snap, true)) std::fprintf(stderr, "recompiler: no snapshot written to %s\n", snap);
+	I.lean = std::getenv("RECOMP_LEAN") && std::atoi(std::getenv("RECOMP_LEAN")) > 0;
+	I.lean_chain = I.lean && (std::atoi(std::getenv("RECOMP_LEAN")) & LEAN_CHAIN);
 	I.find_code();
 	std::vector<Impl::Chunk> chunks = I.chunks_of_memory();
+	if (const char *profile = std::getenv("RECOMP_PROFILE"); profile && I.lean_chain) I.group_by_calls(chunks, profile);
 	// the blocks the run saw whose words memory no longer holds there: blocks of their own
 	std::unordered_map<uint32_t, size_t> chunk_entry;   // a beginning in memory -> its chunk
 	for (size_t i = 0; i < chunks.size(); i++)
 		for (size_t k = 0; k < chunks[i].words.size(); k++)
-			if (chunks[i].entry[k]) chunk_entry[chunks[i].base + 4 * uint32_t(k)] = i;
+			if (chunks[i].entry[k] == 1 || chunks[i].entry[k] == 2) chunk_entry[chunks[i].addr(k)] = i;
+	const size_t in_memory = chunks.size();
 	size_t older = 0, ran_missing = 0;
 	{
 		std::vector<std::pair<uint32_t, const std::vector<uint32_t> *>> extra;
@@ -725,12 +938,32 @@ bool Mips3Recompiler::write(const char *path, const char *name, int parts)
 			while (next < size_t(parts) && sum * size_t(parts) >= total * next) bound[next++] = i + 1;
 		}
 	}
-	const std::string layout = mips3_recomp_layout_text();
+	const std::string layout = mips3_recomp_layout_text() + (I.lean ? lean_layout_text() : "");
+	LeanJob job;
+	if (I.lean)
+	{
+		job.features = uint32_t(std::atoi(std::getenv("RECOMP_LEAN")));
+		job.slow = &I.slow; job.strong = &I.strong; job.hooks = I.cpu.hook_addresses(); job.idle_hooks = I.cpu.idle_hooks();
+		std::sort(job.idle_hooks.begin(), job.idle_hooks.end());
+		std::sort(job.hooks.begin(), job.hooks.end());
+		job.ram_size = I.spaces[0].size;
+		// (above the last page with code no store can go into a protected page)
+		for (size_t i = 0; i < in_memory; i++)
+		{
+			const Impl::Chunk &c = chunks[i];
+			for (const LeanPiece &p : c.pieces.empty() ? std::vector<LeanPiece>{ { c.base, uint32_t(c.words.size()) } } : c.pieces)
+			{
+				const uint32_t end = (p.pc & 0x1fffffffu) + 4 * p.words;
+				if (end <= job.ram_size) job.code_top = std::max(job.code_top, (end + 0xfffu) & ~0xfffu);
+			}
+		}
+		std::fprintf(stderr, "recompiler: lean, features %u; no code in the RAM from %08X on\n", job.features, 0x80000000u + job.code_top);
+	}
 	const uint32_t hot = mips3_recomp_hotspots(I.cpu);
 	for (int part = 0; part < parts; part++)
 	{
 		const size_t lo = bound[size_t(part)], hi = bound[size_t(part) + 1];
-		std::string o, table, words;
+		std::string o, table, words, lean_table;
 		char line[1024];
 		std::snprintf(line, sizeof(line),
 			"// The program of %s, recompiled from the game's program in memory by the headless tool (tools/recomp): part %d of %d,\n"
@@ -739,9 +972,9 @@ bool Mips3Recompiler::write(const char *path, const char *name, int parts)
 			"// The handlers of the MIPS core are built into the blocks with the instruction words as constants. The blocks work on\n"
 			"// the program's Mips3 object: the places of its members are checked below.\n"
 			"#include <cstddef>\n"
-			"#include \"cpu/mips3/mips3_ops.h\"\n"
+			"#include \"cpu/mips3/%s.h\"\n"
 			"#include \"cpu/mips3/mips3_recomp_registry.h\"\n",
-			name, part + 1, parts, hi - lo);
+			name, part + 1, parts, hi - lo, I.lean ? "mips3_lean" : "mips3_ops");
 		o += line;
 		if (part == 0) o += "#include \"cpu/mips3/mips3_rc_bridge.h\"   // (the core's calls back into the program: once in a module)\n";
 		o += "\nusing namespace mips;\nextern const Mips3RcHost *mips3_rc_host;\n" + layout + "\nnamespace {\n\n";
@@ -758,15 +991,20 @@ bool Mips3Recompiler::write(const char *path, const char *name, int parts)
 			const Impl::Chunk &c = chunks[i];
 			char fname[48];
 			std::snprintf(fname, sizeof(fname), "c%08X_%zu", c.base, i);
-			emit_chunk(o, table, at, I.cpu, c.base, c.words, c.entry, fname, I.slow);
+			if (I.lean) lean_emit(job, o, table, lean_table, at, i - lo, I.cpu.hotspots(), c.pieces.empty() ? std::vector<LeanPiece>{ { c.base, uint32_t(c.words.size()) } } : c.pieces, c.words, c.entry, fname, i < in_memory && (c.base & 0x1fffffffu) < job.ram_size);
+			else emit_chunk(o, table, at, I.cpu, c.base, c.words, c.entry, fname, I.slow);
 			words += "\t";
 			for (uint32_t x : c.words) { std::snprintf(line, sizeof(line), "0x%08Xu,", x); words += line; }
 			words += "\n";
 			at += c.words.size();
 		}
 		o += "\nconst uint32_t kWords[] = {\n" + words + "};\nconst Mips3RecompBlock kBlocks[] = {\n" + table;
-		std::snprintf(line, sizeof(line), "};\nMips3RecompSet kSet = {\"%s\", kBlocks, sizeof(kBlocks) / sizeof(kBlocks[0]), nullptr, 0x%08Xu, 0x%08Xu, &mips3_rc_host};\n"
-		                                  "[[maybe_unused]] const int kRegistered = (mips3_recomp_register(&kSet), 0);\n}\n", name, mips3_recomp_layout(), hot);
+		o += "};\n";
+		if (I.lean) o += "const Mips3RecompChunk kChunks[] = {\n" + lean_table + "};\n";
+		char lean_set[128] = "nullptr, 0, 0";
+		if (I.lean) std::snprintf(lean_set, sizeof(lean_set), "kChunks, sizeof(kChunks) / sizeof(kChunks[0]), 0x%Xu", job.ram_size);
+		std::snprintf(line, sizeof(line), "Mips3RecompSet kSet = {\"%s\", kBlocks, sizeof(kBlocks) / sizeof(kBlocks[0]), nullptr, 0x%08Xu, 0x%08Xu, &mips3_rc_host, %s};\n"
+		                                  "[[maybe_unused]] const int kRegistered = (mips3_recomp_register(&kSet), 0);\n}\n", name, mips3_recomp_layout(), hot, lean_set);
 		o += line;
 		// (the file is only written when it changes: the build compiles again what is new)
 		const std::string file = std::string(path) + "_" + std::to_string(part) + ".cpp";

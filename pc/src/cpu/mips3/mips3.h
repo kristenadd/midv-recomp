@@ -48,6 +48,8 @@ constexpr int TLB_ENTRIES = 48;
 //  nothing was done; the instruction is run the full way)
 enum : int { R_OK = 0, R_EXC = 1, R_NULLIFY = 2, R_SLOW = 3 };
 
+constexpr int kLeanBias = 0x20000000;   // (mips3_lean.h)
+
 class Mips3;
 using block_fn = void (*)(Mips3 &);
 
@@ -83,13 +85,17 @@ public:
 	// before the block that starts at `pc` runs, interpreted or recompiled alike (the run loop calls it). It does not run
 	// when the address is reached inside a block (only a branch's, jump's or call's target, or an exception's return, begin
 	// one). Without hooks this costs one test per block.
-	void add_pc_hook(uint32_t pc, std::function<void(Mips3 &)> fn)
+	// (idles: a hook that does nothing while hooks_idle is set; the lean blocks run on past it then)
+	void add_pc_hook(uint32_t pc, std::function<void(Mips3 &)> fn, bool idles = false)
 	{
+		if (idles) m_idle_hooks.push_back(pc);
 		m_pc_hooks[pc] = std::move(fn);
 		m_hook_bits |= 1ull << ((pc >> 2) & 63);
 		unchain(pc);
+		for (auto &l : m_lean) lean_unknown(l.second);
+		clear_fast_slots();
 	}
-	void clear_pc_hooks() { m_pc_hooks.clear(); m_hook_bits = 0; }
+	void clear_pc_hooks() { m_pc_hooks.clear(); m_hook_bits = 0; clear_fast_slots(); }
 
 	// MAME's DRC hotspots: when the instruction at `pc` (with word `opcode`) runs, `cycles` more are eaten
 	void add_hotspot(uint32_t pc, uint32_t opcode, uint32_t cycles);
@@ -133,13 +139,22 @@ public:
 	struct TlbEntry { uint64_t page_mask = 0, entry_hi = 0, entry_lo[2] = {}; };
 	TlbEntry tlb[TLB_ENTRIES];
 
-	uint32_t *vtlb = nullptr;          // virtual page -> physical page | flags  (1 << 20 entries)
-	uint8_t **rfast = nullptr;         // physical page -> host memory, or nullptr (1 << 20 entries)
-	uint8_t **wfast = nullptr;         // the same for writes (nullptr: read only, or a page with recompiled code)
+	alignas(8) uint32_t *vtlb = nullptr;          // virtual page -> physical page | flags  (1 << 20 entries)
+	alignas(8) uint8_t **rfast = nullptr;         // physical page -> host memory, or nullptr (1 << 20 entries)
+	alignas(8) uint8_t **wfast = nullptr;         // the same for writes (nullptr: read only, or a page with recompiled code)
 	// The two steps above as one, for the recompiled blocks (mips3_ops.h `fast`): virtual page -> the host address of
 	// its memory minus the page's own address (host = entry + address), or 0 where vtlb and rfast / wfast do not both
 	// allow the access. With user_check on, both point to an empty table: every access the long way.
-	uintptr_t *vr = nullptr, *vw = nullptr;
+	alignas(8) uintptr_t *vr = nullptr;
+	alignas(8) uintptr_t *vw = nullptr;
+
+	// (the lean generator's blocks, mips3_lean.h: the conventions are explained there)
+	uint8_t *lean_ram = nullptr;       // host memory of the RAM at 80000000, less that address; nullptr: not all of it is mapped
+	uint32_t lean_exc = 0, lean_recheck = 0;
+	int lean_bias = 0, lean_pre = 0, lean_pre_ic = 0;
+	void (*lean_write)(void *ctx, uint32_t pa, uint32_t data, uint32_t mask) = nullptr;   // (bus.write32 as a plain call: the lean blocks' writes to a device)
+	void *lean_write_ctx = nullptr;
+	uint32_t hooks_idle = 0;                          // (set by the owner between two runs: add_pc_hook)
 
 	PhysBus bus;                       // the physical addresses that are not plain memory (map_ram)
 
@@ -150,6 +165,17 @@ public:
 	// a block for a pc: compiled in, checked against memory; nullptr: interpret
 	block_fn find_block(uint32_t pc);
 	void register_blocks(const Block *blocks, size_t n);
+	// The lean generator's blocks: a chunk's blocks go on to each other without a test of their own as long as all of its
+	// words are memory's and no hook stands in it but those the generator knew (`hooks`, which end a chunk's run anyway).
+	// Block::chain of such a block is its chunk's flag, used here as the chunk's name only.
+	struct Hotspot { uint32_t opcode, cycles; };
+	// top: the chunk stores into the RAM above this address without a look at the page table: such chunks and protected pages
+	// up there (the boot ROM's loader and what else runs there before the game does) do not go together - when one is to be
+	// used, the others are forgotten (lean_high). 0: a chunk that looks at the table.
+	// parts: the pieces of the program the function is made of, this entry and the ones after it (their chain is the same;
+	// the hooks are at the first).
+	struct LeanChunk { uint32_t pc; uint32_t words; const uint32_t *code; uint8_t *chain; uint32_t top; const uint32_t *hooks; uint32_t nhooks; uint32_t parts; };
+	void register_lean(const LeanChunk *chunks, size_t n, uint32_t ram_size);
 	// (a profile's names: every function of the registered blocks - a chunk of the module - with the lowest address of
 	// its blocks, sorted by the function's address)
 	std::vector<std::pair<uintptr_t, uint32_t>> chunk_functions() const;
@@ -215,9 +241,10 @@ private:
 	VtlbSlot m_slots[2 * TLB_ENTRIES + 2];
 
 	std::unordered_map<uint32_t, std::function<void(Mips3 &)>> m_pc_hooks;
+	std::vector<uint32_t> m_idle_hooks;
 	uint64_t m_hook_bits = 0;     // bit (pc >> 2) & 63 set for every hook's address
 
-	struct Hotspot { uint32_t opcode, cycles; };
+
 	std::unordered_map<uint32_t, Hotspot> m_hotspots;
 
 	// state: 0 unchecked, 1 good, -1 differs from memory. alt: another block of the same address (code the program loads
@@ -231,12 +258,28 @@ private:
 	std::unordered_map<uint32_t, std::vector<uint32_t>> m_page_blocks;   // physical page -> block pcs
 	// the blocks found last, by address: a direct-mapped cache in front of m_blocks (the run loop asks at every block). A
 	// slot is emptied when its block is to be checked again (code_page_written), all of them when the blocks change.
-	struct FastSlot { uint32_t pc; block_fn fn; };
+	// (bit 0 of pc: a lean block that must come back to the run loop at its end)
+	struct FastSlot { uint32_t pc; block_fn fn; };   // (pc's low bits: 1 a lean block with the bias, 2 a hook there: SLOT_*)
+	enum : uint32_t { SLOT_LOOSE = 1, SLOT_HOOK = 2 };
 	static constexpr uint32_t kFastSlots = 1u << 16;
 	std::unique_ptr<FastSlot[]> m_fast;
 	void clear_fast_slots() { for (uint32_t i = 0; i < kFastSlots; i++) m_fast[i] = FastSlot{ ~0u, nullptr }; }
 	bool translate_fetch(uint32_t va, uint32_t &pa);
+	struct LeanState { const LeanChunk *c; int state; };   // state: 0 unchecked, 1 good, -1 not
+	std::unordered_map<const uint8_t *, LeanState> m_lean;
+	std::unordered_map<uint32_t, std::vector<const uint8_t *>> m_page_lean;   // physical page -> the chunks known good there
+	uint32_t m_lean_ram_size = 0;
+	uint32_t m_lean_top = 0;                  // LeanChunk::top (one value in a module)
+	std::vector<uint32_t> m_lean_high;        // the protected pages above it
+	void lean_protected(uint32_t page);       // a page has been protected
+	bool lean_good(const uint8_t *chain);
+	void lean_unknown(LeanState &s);
+	void lean_map();
+	void run_lean();
 public:
+	const std::vector<uint32_t> &idle_hooks() const { return m_idle_hooks; }
+	bool has_hook(uint32_t pc) const { return m_pc_hooks.count(pc) != 0; }
+	std::vector<uint32_t> hook_addresses() const { std::vector<uint32_t> v; for (const auto &h : m_pc_hooks) v.push_back(h.first); return v; }
 	const std::unordered_map<uint32_t, Hotspot> &hotspots() const { return m_hotspots; }
 	uint32_t config_reg() const { return compute_config(); }
 	bool fetch(uint32_t va, uint32_t &op);   // false: no mapping (no exception taken)
