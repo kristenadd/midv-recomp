@@ -327,6 +327,24 @@ void eer_init(const cs::Bytes *saved)
 	if (saved && saved->size() == kKeptEnd - kKept) { ::memcpy(host(kKept), saved->data(), saved->size()); return; }
 	::memcpy(host(kKept), kFactory, sizeof kFactory);
 }
+void operator_settings(int free_play, int difficulty)
+{
+	// (as the board's own settings screen writes them, and what the game reads from them when it starts)
+	const bool runs = G(uint8_t, 0x8048658c) != 0;
+	if (free_play >= 0)
+	{
+		const uint32_t v = (uint32_t(eer_gets(0x14)) & ~1u) | uint32_t(free_play != 0);
+		if (v != uint32_t(eer_gets(0x14))) eer_puts(0x14, v);
+		if (runs) { G(uint, 0x80486584) = v; G(uint, k_coin_options) = v; G(uint, 0x803b5110) = cn_credits(); G(int, 0x803b5114) = cn_discount(); update_coins(0); }
+	}
+	if (difficulty >= 1 && difficulty <= 6)
+	{
+		const uint32_t v = (uint32_t(eer_gets(0x16)) & ~7u) | uint32_t(difficulty - 1);
+		if (v != uint32_t(eer_gets(0x16))) eer_puts(0x16, v);
+		G(uint, k_game_options) = v; G(uint, k_difficulty_level) = v & 7;
+	}
+	if (!runs) cn_init();                                              // (the coins' part: the board's start-up did it, before the game)
+}
 void coin(int slot) { G(uint8_t, 0x80486590 + slot) = uint8_t(G(uint8_t, 0x80486590 + slot) + 1); }
 
 int get_lap_count(W track) { return G(int, 0x800e2de8 + track.i() * 0x14); }
@@ -343,6 +361,8 @@ bool load_program()                                                // the game's
 		if (size_t(from) + len > b.size() || to + len > kRamSize) return false;
 		::memcpy(g_ram + to, p + from, len);
 	}
+	// the "th" beside the position (HudTex): the board draws 16 dots of its 18 and so cuts the right edge of the h off
+	if (G(int16_t, 0x800e86f0 + 12) == 16) G(int16_t, 0x800e86f0 + 12) = 18;
 	return true;
 }
 

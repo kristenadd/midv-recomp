@@ -17,7 +17,7 @@
 namespace {
 SDL_Window *s_window; SDL_GLContext s_gl;
 cs::Disk s_disk;
-std::string s_out = ".", s_kept_file;
+std::string s_out = ".", s_kept_file; bool s_native = false; int s_free_play = -1, s_difficulty = -1;
 std::multimap<int, std::pair<std::string, std::pair<uint32_t, int>>> s_script;
 std::set<int> s_shots;
 int s_tick = 0, s_frames = 0, s_shot_every = 0, s_pictures = 0, s_ram_at = -1; bool s_virtual = false, s_stats = false;
@@ -120,6 +120,7 @@ void present(int interval)
 	{
 		int w, h; SDL_GetWindowSizeInPixels(s_window, &w, &h); const int pw = std::min(w, h * 4 / 3), ph = pw * 3 / 4;
 		game::gfx_present((w - pw) / 2, (h - ph) / 2, pw, ph); SDL_GL_SwapWindow(s_window); events();
+		if (s_native) game::gfx_resize(pw, ph);
 	}
 	if (!s_virtual && interval > 0)                                // not more than 60 a second, whatever the display's rate
 	{
@@ -139,12 +140,12 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++)
 	{
 		const std::string a = argv[i]; auto next = [&] { return i + 1 < argc ? argv[++i] : ""; };
-		if (a == "--disk") disk = next(); else if (a == "--size") std::sscanf(next(), "%dx%d", &w, &h);
+		if (a == "--disk") disk = next(); else if (a == "--resolution") { const std::string r = next(); s_native = r == "native"; if (const int by = std::atoi(r.c_str()); by == 1 || by == 2) w = 512 * by, h = 384 * by; } else if (a == "--size") std::sscanf(next(), "%dx%d", &w, &h);
 		else if (a == "--inputs") inputs = next(); else if (a == "--frames") s_frames = std::atoi(next());
 		else if (a == "--shot") s_shots.insert(std::atoi(next())); else if (a == "--shot-every") s_shot_every = std::atoi(next());
 		else if (a == "--out") s_out = next(); else if (a == "--virtual") s_virtual = true; else if (a == "--stats") s_stats = true;
 		else if (a == "--trace") game::g_host.trace = true; else if (a == "--ram-at") s_ram_at = std::atoi(next()); else if (a == "--keep") s_kept_file = next();
-		else if (a == "--track") game::g_host.track = std::atoi(next()); else if (a == "--board-pace") game::g_host.board_pace = true; else if (a == "--drive") game::g_host.drive = std::atoi(next()); else if (a == "--no-clock") s_no_clock = true;
+		else if (a == "--track") game::g_host.track = std::atoi(next()); else if (a == "--free-play") s_free_play = std::atoi(next()); else if (a == "--difficulty") s_difficulty = std::atoi(next()); else if (a == "--fps") game::g_host.board_pace = std::atoi(next()) < 60; else if (a == "--soft") game::g_host.sharp = false; else if (a == "--board-pace") game::g_host.board_pace = true; else if (a == "--drive") game::g_host.drive = std::atoi(next()); else if (a == "--no-clock") s_no_clock = true;
 		else if (a == "--wav") s_wav_file = next(), s_at_end = write_wav;
 		else if (a == "--moment") moment = next(); else if (a == "--call") calls.push_back(next());
 	}
@@ -176,7 +177,7 @@ int main(int argc, char **argv)
 		for (const std::string &c : calls) if (const game::Entry *e = game::find(c.c_str())) e->fn(x); else std::fprintf(stderr, "no %s\n", c.c_str());
 		shot(0); std::printf("%d triangles, %d draws\n", game::g_gfx.triangles, game::g_gfx.draws); return 0;
 	}
-	game::eer_init(kept.empty() ? nullptr : &kept);
+	game::eer_init(kept.empty() ? nullptr : &kept); game::operator_settings(s_free_play, s_difficulty);
 	if (!s_virtual) { const SDL_AudioSpec spec{SDL_AUDIO_S16LE, 2, 31250}; if (SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sound_out, nullptr)) SDL_ResumeAudioStreamDevice(st); else std::fprintf(stderr, "no sound: %s\n", SDL_GetError()); }
 	game::game_main();
 	return 0;

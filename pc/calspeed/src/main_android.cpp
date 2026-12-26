@@ -10,7 +10,9 @@
 // race the radio; VIEW the next view; the lever the gears; START + LIVE held 1 s quits. Elsewhere a game controller or a
 // keyboard (arrows, 1 start, 5 coin, Q view, R radio, A / Z shift). Back quits.
 //
-// Launch extras: volume (percent). For tests: board_pace=1 (30 pictures a second on the road), size=<w>x<h> the picture's, inputs=<file>, track, drive, noclock, trace, stats=1,
+// Launch extras: free_play (0, 1), difficulty (1 easiest to 6 hardest), fps (60, or the board's 30 on the road),
+// resolution (1, 2 times the board's 512x384, or native: the screen's, as without it): also when the launcher comes back to a
+// running game with others; volume (percent). For tests: size=<w>x<h> the picture's, inputs=<file>, track, drive, noclock, trace, stats=1,
 // shot=<ticks>, fresh=1 (nothing kept is read or written), finish=1 (waits for the GPU, to time it).
 #include "game/calls.h"
 #include "game/gfx.h"
@@ -47,7 +49,7 @@
 
 void profile_write(); extern volatile int s_ats; extern int s_profile;
 namespace {
-android_app *s_app; std::atomic<bool> s_quit{false}, s_paused{false}, s_away{false};
+android_app *s_app; std::atomic<bool> s_quit{false}, s_paused{false}, s_away{false}, s_settings{false};
 std::string s_folder, s_card, s_kept_file;
 cs::Disk s_disk;
 
@@ -193,7 +195,7 @@ void on_command(android_app *app, int32_t c)
 	if (c == APP_CMD_INIT_WINDOW && app->window) window_here(app->window);
 	else if (c == APP_CMD_TERM_WINDOW) window_gone();
 	else if (c == APP_CMD_PAUSE) { s_paused = s_away = true; if (s_tick) keep(); }
-	else if (c == APP_CMD_RESUME) s_paused = s_away = false;
+	else if (c == APP_CMD_RESUME) s_paused = s_away = false, s_settings = true;
 	else if (c == APP_CMD_DESTROY) s_quit = true;
 }
 void poll(int ms)
@@ -273,6 +275,7 @@ void shot(int n)
 	for (size_t i = 0; i < size_t(w * h); i++) std::memcpy(&px[i * 4], &rgb[i * 3], 3);
 	png_write_rgba(s_card + "/cs_" + std::to_string(n) + ".png", w, h, px.data());
 }
+void settings();
 void present(int interval)
 {
 	static int last = 0, count = 0, missed = 0, from = 0; static double slot = 0, begin = 0, work = 0, worst = 0, gl = 0, stat = 0;
@@ -286,7 +289,7 @@ void present(int interval)
 	{ static int mark = 0; if (s_profile == 2 && begin > 0 && t1 - begin - s_waited < 0.025) s_ats = mark; mark = s_ats; }  // profile=2: only the late ones
 	game::g_gfx.read_us = game::g_gfx.bind_us = 0;
 	if (s_surf != EGL_NO_SURFACE) eglSwapBuffers(s_dpy, s_surf);
-	events();
+	events(); if (s_settings) { s_settings = false; settings(); }
 	const double now = os::seconds(), step = 1.0 / 60; if (interval > 0) { if (now > slot + 4 * step) slot = now; slot += step; if (slot > now + 0.0015) usleep(useconds_t((slot - now - 0.001) * 1e6)); }
 	count++; if (stat == 0) stat = now, from = s_tick;
 	if (now - stat >= 5)
@@ -297,6 +300,22 @@ void present(int interval)
 		game::g_gfx = {}; count = missed = 0; work = worst = gl = 0; stat = now; from = s_tick;
 	}
 	s_waited = 0; begin = os::seconds();
+}
+// the launcher's settings: at the start, and again when it comes back to the running game (its new intent: MidvActivity.java)
+void settings()
+{
+	static int free_play = -1, difficulty = -1;
+	auto number = [](const char *n, int lo, int hi) { const std::string s = option(n); const int v = s.empty() ? -1 : std::atoi(s.c_str()); return v >= lo && v <= hi ? v : -1; };
+	const int f = number("free_play", 0, 1), d = number("difficulty", 1, 6), fps = number("fps", 30, 60);
+	game::operator_settings(f != free_play ? f : -1, d != difficulty ? d : -1);
+	if (f >= 0) free_play = f;
+	if (d >= 0) difficulty = d;
+	if (fps >= 0) game::g_host.board_pace = fps < 60;
+	// (times the board's 512 x 384, or as large as it is shown)
+	const std::string r = option("resolution"); const int by = r.empty() ? 0 : std::atoi(r.c_str()), shown = std::min(s_sw, s_sh * 4 / 3);
+	if (by == 1 || by == 2) game::gfx_resize(512 * by, 384 * by); else if (r == "native" && shown > 0) game::gfx_resize(shown, shown * 3 / 4);
+	if (!r.empty()) LOG("resolution %s", r.c_str());
+	LOG("free play %d, difficulty %d, %d pictures a second", f, d, game::g_host.board_pace ? 30 : 60);
 }
 void log(int line, const char *t) { if (s_stats) LOG("[%d] %d: %s", s_tick, line, t); }
 
@@ -371,11 +390,12 @@ void android_main(android_app *app)
 	while (!s_quit && s_surf == EGL_NO_SURFACE) poll(100);
 	game::g_ram = static_cast<uint8_t *>(std::calloc(game::kRamSize, 1));
 	game::Host &g = game::g_host; g.disk = &s_disk; g.micros = micros; g.input = input; g.idle = idle; g.log = log; g.present = present;
-	s_profile = number("profile", 0); if (s_profile) profile_start(); g.reader_start = [] { os::pin_thread_to_core(2); }; g.board_pace = number("board_pace", 0); g.track = number("track", -1); g.drive = number("drive", 0); g.trace = number("trace", 0);
+	s_profile = number("profile", 0); if (s_profile) profile_start(); g.reader_start = [] { os::pin_thread_to_core(2); }; g.track = number("track", -1); g.drive = number("drive", 0); g.trace = number("trace", 0);
 	if (!game::load_program()) { LOG("no program on the disk"); leave(); }
 	cs::Bytes kept; if (!s_fresh) { std::ifstream f(s_kept_file, std::ios::binary); kept.assign(std::istreambuf_iterator<char>(f), {}); }
 	game::eer_init(kept.empty() ? nullptr : &kept);
 	if (const int v = number("volume", -1); v >= 0 && v <= 100) { uint8_t *p = game::host(0x80485978); p[0] = uint8_t(v * 255 / 100); p[1] = uint8_t(v * 195 / 100); }
+	s_settings = false; settings();
 	s_zero = os::seconds(); open_sound();
 	game::game_main(); leave();
 }

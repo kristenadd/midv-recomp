@@ -21,6 +21,7 @@ struct Host
 	int force = 0;                                                 // what the wheel's motor is asked for
 	bool reader = true;                                            // the disk is read by a thread of its own
 	void (*reader_start)() = nullptr;                              // first thing on the reader's thread
+	bool sharp = true;                                             // the flat pictures and the flag girls enlarged with sharp edges
 	bool board_pace = false;                                       // the board's 30 pictures a second on the road, not 60
 	bool trace = false; int track = -1; int drive = 0;         // (tests: which track; the computer drives)
 };
@@ -32,6 +33,7 @@ void coin(int slot);
 void eer_init(const cs::Bytes *saved);
 void kept(cs::Bytes &out);
 bool kept_dirty();
+void operator_settings(int free_play, int difficulty);          // 0 or 1, 1 (easiest) to 6 (hardest); -1 leaves it. Also while the game runs
 bool load_program();                                                // the program's data, from the disk
 void game_main();
 void snd_render(int16_t *out);                                      // 240 stereo frames of 31250 a second; any thread

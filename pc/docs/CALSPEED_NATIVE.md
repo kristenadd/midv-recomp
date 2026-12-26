@@ -42,7 +42,7 @@ fading, the running mean of the player's speed that the opponents go by, skid ma
 And a picture shorter than a 60th was taken for a 30th, which made the other cars twice as fast. With a simple driver a race
 takes the same time at 30 and at 60, within 4 %.
 
-`--board-pace` (launch extra `board_pace=1`) gives the board's 30, to compare.
+`--board-pace` (or `--fps 30`; launch extra `fps=30`) gives the board's 30, to compare.
 
 ## Making it
 
@@ -79,6 +79,20 @@ reading them on the game's thread, and the next piece of road's textures taken a
 Tried there without a player, by key presses sent to it: coin, start, the menus, leaving and coming back. Volume and saving were tried
 on the Mac only. The wheel, pedals and lever are read as in the
 other games' app but were not driven by hand yet.
+
+## Settings
+
+Free play, difficulty (1 easiest to 6 hardest; 3 is the factory's), 60 or 30 pictures a second, and the size the picture is drawn at (1 or 2 times the board's
+512x384, or the screen's own): launch extras `free_play`, `difficulty`, `fps` and `resolution` (1, 2, native), which Grid Start sends (RidgeRacer, `tools/GridStart/make_content.py`), also to a game still running. On the Mac `--free-play`,
+`--difficulty`, `--fps`, `--resolution`. The first two are the board's own settings (`operator_settings` in lib.cpp). Without free play a game is three
+coins, the factory's price.
+
+The flat pictures (instruments, menus) and the girls at the start and the finish are enlarged as plain pixels, all of one size: at 2.5
+times, two dots of the screen and one shared with the neighbour (`kSharp` in gfx.cpp). The full-screen films stay smooth. `--soft` on
+the Mac gives the chip's blend, to compare.
+
+One thing differs from the board on purpose: the "th" beside the position is drawn whole; the board (MAME too) cuts the h's right
+edge off (`load_program`).
 
 ## Options for tests
 

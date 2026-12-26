@@ -21,18 +21,21 @@ struct Combine { uint8_t fn, factor, local, other, invert; bool operator==(const
 struct State
 {
 	Combine colour{3, 3, 1, 1, 0}, alpha{2, 8, 0, 2, 0};
-	uint8_t src = 4, dst = 0, depth_mode = 2, depth_fn = 1, depth_mask = 1, colour_mask = 1, ref = 5, clamp_s = 0, clamp_t = 0;
+	uint8_t src = 4, dst = 0, depth_mode = 2, depth_fn = 1, depth_mask = 1, colour_mask = 1, ref = 5, clamp_s = 0, clamp_t = 0, sharp = 0;
 	uint32_t constant = 0xffffffffu;
 	bool operator==(const State &) const = default;
 };
-struct Tex { GLuint id; uint32_t from, to; float su, sv; bool keyed; uint8_t clamp; };
+struct Tex { GLuint id; uint32_t from, to; float su, sv; bool keyed; uint8_t clamp; bool sharp = false; };
 struct V { float x, y, oow, s, t; uint8_t c[4]; };
-struct Run { State st; Tex *tex; int first, count; };
-struct Prog { GLuint id; GLint constant, fog, ref, keyed; };
+struct Part { float s0 = -1e6f, t0 = -1e6f, s1 = 1e6f, t1 = 1e6f; bool operator==(const Part &) const = default; };   // of a texture, 0 to 1 across it
+struct Run { State st; Tex *tex; int first, count; Part part; };
+struct Prog { GLuint id; GLint constant, fog, ref, keyed, solid, part; };
 
 std::vector<uint8_t> s_mem(kTexMemory);
 std::map<uint64_t, Tex> s_texs;                                    // by address, palette and key colour
 State s_st;
+Part s_part;                                                       // what the flat picture being drawn takes of its texture
+bool s_flat = false;                                               // (a flat picture is being drawn)
 Tex *s_tex = nullptr;
 std::vector<V> s_v;
 std::vector<Run> s_runs;
@@ -71,6 +74,18 @@ GLuint program(const std::string &vs, const std::string &fs, std::string &err)
 	if (!ok && err.empty()) { char log[2048]; glGetProgramInfoLog(p, sizeof log, nullptr, log); err = log; }
 	return p;
 }
+// The flat pictures (the instruments, the menus) and the flag girls were made for 512 x 384; drawn larger, the chip's straight blend
+// between their dots is a blur. Here every dot is a plain square, all of the same size whatever the scale (2.5 on the cabinet): only
+// a dot of the screen that lies across the border of two shares their colours, by how much of it is in each. Many pictures lie side by
+// side in one texture: nothing is taken from beyond the part that is drawn (u_part).
+const char *kSharp =
+	"vec4 sharp(vec2 st) {\n"
+	"  vec2 size = vec2(textureSize(u_tex, 0)), p = st * size, d = max(abs(dFdx(p)) + abs(dFdy(p)), vec2(1e-4));\n"
+	"  vec4 plain = texture(u_tex, st); if (max(d.x, d.y) > 1.0) return plain;\n"
+	"  vec2 lo = floor(u_part.xy * size + 0.01), hi = max(ceil(u_part.zw * size - 0.01) - 1.0, lo), e = floor(p + 0.5), f = clamp((p - e) / d + 0.5, 0.0, 1.0); vec4 sum = vec4(0.0); float a = 0.0;\n"
+	"  for (int i = 0; i < 4; i++) { vec2 q = vec2(i & 1, i >> 1), g = mix(1.0 - f, f, q); float w = g.x * g.y;\n"
+	"    vec4 t = textureLod(u_tex, (clamp(e + q - 1.0, lo, hi) + 0.5) / size, 0.0); float s = w * max(t.a, u_solid); a += w * t.a; sum += vec4(t.rgb * s, s); }\n"
+	"  return vec4(sum.a > 0.002 ? sum.rgb / sum.a : plain.rgb, a); }\n";
 // how the chip puts texture, corner colour and constant together, written out as a shader
 std::string combined(const Combine &c, bool rgb)
 {
@@ -98,16 +113,18 @@ std::string combined(const Combine &c, bool rgb)
 Prog &prog(const State &s)
 {
 	uint64_t k = 0; for (const Combine &c : {s.colour, s.alpha}) k = k << 20 | c.fn << 16 | c.factor << 12 | c.local << 8 | c.other << 4 | c.invert;
+	k |= uint64_t(s.sharp) << 40;
 	const auto it = s_progs.find(k);
 	if (it != s_progs.end()) return it->second;
 	const char *local[2] = {"col", "u_const"}, *other[3] = {"col", "t", "u_const"};
 	const std::string fs = std::string(CS_GLSL) +
-		"in vec2 v_st; in vec4 v_col; uniform sampler2D u_tex, u_fogtab; uniform vec4 u_const; uniform vec3 u_fog; uniform float u_ref, u_keyed; out vec4 o;\n"
+		"in vec2 v_st; in vec4 v_col; uniform sampler2D u_tex, u_fogtab; uniform vec4 u_const; uniform vec3 u_fog; uniform float u_ref, u_keyed, u_solid; uniform vec4 u_part; out vec4 o;\n" +
+		(s.sharp ? kSharp : "") +
 		"vec3 fogged(vec3 c) {\n"
 		"  float iw = clamp(gl_FragCoord.w, 1.6e-5, 0.99999); float e = floor(-log2(iw)); float m = iw * exp2(e + 1.0);\n"
 		"  return mix(c, u_fog, texture(u_fogtab, vec2((4.0 * (e + 2.0 - m) + 0.5) / 64.0, 0.5)).r);\n}\n"
 		"void main() {\n"
-		"  vec4 t = texture(u_tex, v_st); if (u_keyed > 0.5 && t.a < 0.02) discard;\n"
+		"  vec4 t = " + (s.sharp ? "sharp" : "texture") + (s.sharp ? "(v_st)" : "(u_tex, v_st)") + "; if (u_keyed > 0.5 && t.a < 0.02) discard;\n"
 		"  vec4 col = v_col * gl_FragCoord.w;\n"
 		"  vec4 local = vec4(" + local[s.colour.local & 1] + ".rgb, " + local[s.alpha.local & 1] + ".a);\n"
 		"  vec4 other = vec4(" + other[std::min<int>(s.colour.other, 2)] + ".rgb, " + other[std::min<int>(s.alpha.other, 2)] + ".a);\n"
@@ -118,7 +135,7 @@ Prog &prog(const State &s)
 	if (!err.empty()) { std::fprintf(stderr, "shader: %s\n%s\n", err.c_str(), fs.c_str()); std::abort(); }
 	glUseProgram(p);
 	glUniform1i(glGetUniformLocation(p, "u_tex"), 0); glUniform1i(glGetUniformLocation(p, "u_fogtab"), 1);
-	return s_progs[k] = Prog{p, glGetUniformLocation(p, "u_const"), glGetUniformLocation(p, "u_fog"), glGetUniformLocation(p, "u_ref"), glGetUniformLocation(p, "u_keyed")};
+	return s_progs[k] = Prog{p, glGetUniformLocation(p, "u_const"), glGetUniformLocation(p, "u_fog"), glGetUniformLocation(p, "u_ref"), glGetUniformLocation(p, "u_keyed"), glGetUniformLocation(p, "u_solid"), glGetUniformLocation(p, "u_part")};
 }
 GLenum blend(int f) { static const GLenum k[8] = {GL_ZERO, GL_SRC_ALPHA, GL_SRC_COLOR, GL_DST_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_ONE_MINUS_DST_ALPHA}; return k[f & 7]; }
 
@@ -137,6 +154,7 @@ void flush()
 		if (&p != was) { glUseProgram(p.id); was = &p; glUniform3f(p.fog, float(s_fogrgb >> 16 & 255) / 255, float(s_fogrgb >> 8 & 255) / 255, float(s_fogrgb & 255) / 255); }
 		glUniform4f(p.constant, float(s.constant >> 16 & 255) / 255, float(s.constant >> 8 & 255) / 255, float(s.constant & 255) / 255, float(s.constant >> 24) / 255);
 		glUniform1f(p.ref, (float(s.ref) + 0.5f) / 255); glUniform1f(p.keyed, r.tex && r.tex->keyed);
+		if (s.sharp) glUniform4f(p.part, r.part.s0, r.part.t0, r.part.s1, r.part.t1), glUniform1f(p.solid, s.src == 4 && s.dst == 0 && !r.tex->keyed);   // (its clear parts are drawn all the same: the digits)
 		if (s.src == 4 && s.dst == 0) glDisable(GL_BLEND); else { glEnable(GL_BLEND); glBlendFunc(blend(s.src), blend(s.dst)); }
 		if (!s.depth_mode || (s.depth_fn == 7 && !s.depth_mask)) glDisable(GL_DEPTH_TEST); else { glEnable(GL_DEPTH_TEST); glDepthFunc(GLenum(GL_NEVER + (s.depth_fn & 7))); }
 		glDepthMask(s.depth_mask && s.depth_mode);
@@ -155,7 +173,8 @@ void flush()
 }
 void want(int corners)
 {
-	if (s_runs.empty() || s_runs.back().tex != s_tex || !(s_runs.back().st == s_st)) s_runs.push_back({s_st, s_tex, int(s_v.size()), 0});
+	s_st.sharp = g_host.sharp && s_tex && (s_flat || s_tex->sharp);
+	if (s_runs.empty() || s_runs.back().tex != s_tex || !(s_runs.back().st == s_st) || (s_st.sharp && !(s_runs.back().part == s_part))) s_runs.push_back({s_st, s_tex, int(s_v.size()), 0, s_part});
 	s_runs.back().count += corners;
 }
 V *more(int corners) { want(corners); const size_t n = s_v.size(); s_v.resize(n + size_t(corners)); return &s_v[n]; }
@@ -321,14 +340,15 @@ bool gfx_init(int w, int h, std::string &err)
 	for (const GLenum p : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, p, GL_CLAMP_TO_EDGE);
 	glActiveTexture(GL_TEXTURE0);
 	// every way of putting colours together the game was seen to use: made now, a race would stop for one (50 ms on the cabinet)
-	for (const uint64_t k : {0x3211028020ull, 0x3211034020ull, 0x3211038010ull, 0x3311028020ull, 0x3311031110ull, 0x3311034020ull, 0x3311038010ull, 0x3811031010ull, 0x3812028020ull, 0x3812038010ull})
+	for (const uint64_t k : {0x3211028020ull, 0x3211034020ull, 0x3211038010ull, 0x3311028020ull, 0x3311031110ull, 0x3311034020ull, 0x3311038010ull, 0x3811031010ull, 0x3812028020ull, 0x3812038010ull,
+		0x13211028020ull, 0x13211034020ull, 0x13211038010ull, 0x13311028020ull, 0x13311034020ull, 0x13311038010ull, 0x13812028020ull})
 	{
 		const auto of = [](uint32_t v) { return Combine{uint8_t(v >> 16 & 15), uint8_t(v >> 12 & 15), uint8_t(v >> 8 & 15), uint8_t(v >> 4 & 15), uint8_t(v & 15)}; };
-		State st; st.colour = of(uint32_t(k >> 20)); st.alpha = of(uint32_t(k & 0xfffff)); prog(st);
+		State st; st.colour = of(uint32_t(k >> 20 & 0xfffff)); st.alpha = of(uint32_t(k & 0xfffff)); st.sharp = k >> 40 & 1; prog(st);
 	}
 	return true;
 }
-void gfx_resize(int w, int h) { if (w == s_w && h == s_h) return; s_w = w; s_h = h; target(); }
+void gfx_resize(int w, int h) { if (w == s_w && h == s_h) return; flush(); s_w = w; s_h = h; target(); }
 void gfx_present(int x, int y, int w, int h)
 {
 	flush();
@@ -422,11 +442,23 @@ void DrawAlphaFaces()
 	grAlphaBlendFunction(4, 0, 4, 0); grAlphaCombine(2, 8, 0, 2, 0);
 	G(int, k_alpha_count) = 0;
 }
-void grDrawTriangle(W a, W b, W c) { triangle(a.p<float>(), b.p<float>(), c.p<float>()); }
+static void part_of(const float *p, bool first)
+{
+	const float s = p[9] * (s_tex ? s_tex->su : 0), t = p[10] * (s_tex ? s_tex->sv : 0); Part &r = s_part;
+	if (first) r = {s, t, s, t}; else r = {std::min(r.s0, s), std::min(r.t0, t), std::max(r.s1, s), std::max(r.t1, t)};
+}
+void grDrawTriangle(W a, W b, W c)
+{
+	const float *p = a.p<float>(), *q = b.p<float>(), *r = c.p<float>();
+	part_of(p, true); part_of(q, false); part_of(r, false); s_flat = true; triangle(p, q, r); s_flat = false; s_part = {};
+}   // (the roads and cars: agcDrawTriangle)
 void grDrawPlanarPolygon(W n, W index, W corners)
 {
 	const int *i = index.p<int>(); const float *v = corners.p<float>();
+	s_flat = index.u() == 0x800f9244 || index.u() == 0x800f9254;       // (the girls at the start and the finish, moving and still; the others: films)
+	if (s_flat) for (int k = 0; k < n.i(); k++) part_of(v + i[k] * 15, k == 0);
 	for (int k = 2; k < n.i(); k++) triangle(v + i[0] * 15, v + i[k - 1] * 15, v + i[k] * 15);
+	s_flat = false; s_part = {};
 }
 void grDrawLine(W a, W b)
 {
@@ -479,6 +511,7 @@ void SetTexSource(W what, W, W, W)
 	if (what.i() < 0 || n > 0x200) { std::fprintf(stderr, "texture %d?\n", what.i()); return; }
 	now = what.u();
 	const uint32_t r = k_texture + uint32_t(n) * 0xb0; s_tex = bind_record(r, what.i() >> 16);
+	if (s_tex) s_tex->sharp = !std::strncmp(P<char>(r, 0).operator->(), "chrm", 4);   // (the girls in the ending)
 	const bool water = (G(uint, k_p) & 2) && !std::strncmp(P<char>(r, 0).operator->(), "water", 5);
 	if (water == ((G(uint, k_p) & 1) != 0)) return;
 	grDepthMask(!water); G(uint, k_p) = water ? G(uint, k_p) | 1 : G(uint, k_p) & ~1u;
