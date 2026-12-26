@@ -1,0 +1,4 @@
+# made from the player's copy of the game (tools/port.py): not to be handed out
+src/game/g_*.cpp
+src/game/game.h
+src/game/names.h

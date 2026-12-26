@@ -1,0 +1,27 @@
+# California Speed as a program of its own: the Mac's (calspeed) and the cabinet's (libcalspeed.so, ports/android/calspeed.sh).
+# src/game/g_*.cpp, game.h and names.h are made from the player's own copy of the game (tools/port.py) and are not in the repository.
+cmake_minimum_required(VERSION 3.20)
+project(calspeed C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+set(pc ${CMAKE_CURRENT_SOURCE_DIR}/..)
+file(GLOB game CONFIGURE_DEPENDS src/game/*.cpp)
+set(all ${game} src/disk.cpp src/texture.cpp src/dcs.cpp ${pc}/src/machine/chd_reader.cpp ${pc}/src/video/png_io.cpp
+  ${pc}/third_party/miniz/miniz.c ${pc}/third_party/lzma/LzmaDec.c)
+if(ANDROID)
+  set(glue ${ANDROID_NDK}/sources/android/native_app_glue)
+  add_library(calspeed SHARED src/main_android.cpp ${pc}/src/platform/os.cpp ${glue}/android_native_app_glue.c ${all})
+  target_include_directories(calspeed PRIVATE ${glue})
+  target_link_libraries(calspeed PRIVATE android log EGL GLESv3 aaudio)
+  target_link_options(calspeed PRIVATE -u ANativeActivity_onCreate -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+else()
+  find_package(SDL3 REQUIRED CONFIG)
+  add_executable(calspeed src/main.cpp ${all})
+  target_link_libraries(calspeed PRIVATE SDL3::SDL3 "-framework OpenGL")
+endif()
+target_include_directories(calspeed PRIVATE src ${pc}/src ${pc}/third_party/miniz ${pc}/third_party/lzma)
+# the original's arithmetic: singles rounded at every step, wrapping integers, memory seen as any type, char with a sign
+target_compile_options(calspeed PRIVATE -O2 -fsigned-char -fno-strict-aliasing $<$<COMPILE_LANGUAGE:CXX>:-fwrapv -ffp-contract=off -w>)

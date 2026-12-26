@@ -1,0 +1,101 @@
+# the network link between cabinets, the profiler and the disk's own driver are not ported; printing is in lib.cpp
+leave network
+skip TestMessage display InfoMessage InfoMessage1
+skip fdOpen fdSeek fdClose fdRead fdReadReset fdStatus FUN_8001eaa0 FUN_8001ec58 FUN_8001ecdc FUN_8001ee64 FUN_8001e5c0 FUN_8001e778 FUN_8001e84c FUN_8001e82c
+skip SetTexSource Profile Sample FUN_8002e0d4 FUN_8002e148 FUN_8002e1b8 FUN_8002e1ec FUN_8002e294
+skip get_lap_count FUN_80062648 FUN_800624f0 FUN_80062598 FUN_80063348 FUN_8006338c PlayMovie_int32ms StartMovie ControlInit PhoenixInit
+skip ResetTextureDMA FUN_800624c0 LoadBank FUN_80069d44 TriggerStream SoundInit
+skip default_values eer_init FUN_8007c06c FUN_8007c158 FUN_8007cd60 LoadRawSound
+fix SoundCheck
+< = adiStartStream(G(int, 0x8047a450),0x8000,G(int, 0x8047a450) + 0x10000,0x8000,FUN_80069d44)
+> = P<undefined1>(adiStartStream(G(int, 0x8047a450),0x8000,G(int, 0x8047a450) + 0x10000,0x8000,0x80069d44))
+fix FUN_800623b8
+< (&switchD_800623fc::G(P<undefined>, 0x800ea908))[G(uint, k_Game)]
+> P<undefined>(0)
+
+# loops that wait for the picture's interrupt
+fix PlayMovie
+< lVar4 = MovieNext(lVar6,fVar12,uVar7,uVar9);
+> lVar4 = MovieNext(lVar6,fVar12,uVar7,uVar9); if (lVar4 == 0) idle();
+fix StreamReady
+< return G(undefined4, 0x8047a454);
+> if (G(int, 0x8047a454) == 0) idle(); return G(undefined4, 0x8047a454);
+# (for the tests: a chosen track)
+fix SetGameTrack
+< G(undefined4, 0x80701d94) = G(undefined4, 0x80701dc0);
+> G(undefined4, 0x80701d94) = G(undefined4, 0x80701dc0); if (test_track() >= 0 && G(int, k_Game) >= 4) G(int, 0x80701d94) = test_track();
+fix PlayLoadedMovie
+< lVar4 = MovieNext(uVar5,fVar12,uVar7,uVar9);
+> lVar4 = MovieNext(uVar5,fVar12,uVar7,uVar9); if (lVar4 == 0) idle();
+
+# comparisons without a sign, of a byte less a number (in C++ that is a signed int)
+fix FUN_80012c64
+< 9 < *pbVar9 - 0x30
+> 9 < uint(*pbVar9 - 0x30)
+fix FUN_8002e384
+< if (*param_1 - 0x30 < 10) {
+> if (uint(*param_1 - 0x30) < 10) {
+
+# at 60 pictures a second one that took a hair less than a 60th counted as a 30th, and the other cars went twice as far
+fix FUN_8001b258
+< 0.016666668
+> 0.008
+fix DoBGDrones
+< 0.016666668
+> 0.008
+fix FUN_8001c2f0
+< 0.016666668
+> 0.008
+
+# steps taken once a picture, on the road at 60 a second instead of 30 (keep, take, part, board_step: lib.h)
+fix DroneModel
+< * 0.875f
+> * keep(0.875f)
+fix DroneModel
+< = -0.125f / fVar4
+> = -take(0.125f) / fVar4
+fix FUN_8001786c
+< (fVar25 - G(float, 0x800fddd0)) * 0.1f
+> (fVar25 - G(float, 0x800fddd0)) * take(0.1f)
+fix FUN_8001786c
+< if (fVar25 <= 1.2f) {
+> if (fVar25 <= part(1.2f)) {
+fix FUN_8001786c
+< fVar25 < -0.9f
+> fVar25 < part(-0.9f)
+fix FUN_8001786c
+< fVar25 = -0.9f;
+> fVar25 = part(-0.9f);
+fix FUN_8001786c
+< fVar25 = 1.2f;
+> fVar25 = part(1.2f);
+fix FUN_800124ec
+< G(float, 0x800fd58c) = G(float, 0x800fd58c) + fVar3;
+> G(float, 0x800fd58c) = G(float, 0x800fd58c) + part(fVar3);
+fix FUN_800124ec
+< G(float, 0x800fd58c) * G(float, 0x800fde14)
+> G(float, 0x800fd58c) * keep(G(float, 0x800fde14))
+fix mb_renderCar
+< fVar14 * 0.7f
+> fVar14 * take(0.7f)
+fix Update_DroneAi_Globals
+< G(float, k_player_average_speed) * 0.99f
+> G(float, k_player_average_speed) * keep(0.99f)
+fix Update_DroneAi_Globals
+< (P<float>)(G(int, k_leader) + 0x3fc) * 0.01f
+> (P<float>)(G(int, k_leader) + 0x3fc) * take(0.01f)
+fix Update_DroneAi_Globals
+< G(int, k_ahead_counter) = G(int, k_ahead_counter) + 1;
+> G(int, k_ahead_counter) = G(int, k_ahead_counter) + board_step();
+fix position_cheerers
+< G(int, k_cheerer_timer) = G(int, k_cheerer_timer) + 1;
+> G(int, k_cheerer_timer) = G(int, k_cheerer_timer) + board_step();
+fix Animate
+< puVar1[8] = uVar6 - 1;
+> uVar6 = uVar6 + 1 - board_step(); puVar1[8] = uVar6 - 1;
+fix FUN_8001786c
+< GetSkid(G(int, k_driver));
+> if (board_step() != 0) GetSkid(G(int, k_driver));
+
+# the see-through faces: in gfx.cpp (sorted without moving their records)
+skip DrawAlphaFaces
