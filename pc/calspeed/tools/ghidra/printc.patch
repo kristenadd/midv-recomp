@@ -1,0 +1,150 @@
+--- a/cpp/printc.cc
++++ b/cpp/printc.cc
+@@ -261,6 +261,32 @@
+ /// Store off array sizes for printing after the identifier
+ /// \param ct is the data-type to push
+ /// \param noident is \b true if an identifier will not be pushed as part of the declaration
++
++// (the export to C++: pointers print as P<..>, casts between float and integer bits as BITS casts, globals as G(type,name))
++static string cxxType(const Datatype *ct)
++{
++  if (ct->getMetatype()==TYPE_PTR && (ct->getName().size()==0 || ct->getName().find('*')!=string::npos)) {
++    const Datatype *to = ((const TypePointer *)ct)->getPtrTo();
++    if (to->getMetatype()==TYPE_CODE) return "CodeP";
++    return "P<" + cxxType(to) + ">";
++  }
++  if (ct->getMetatype()==TYPE_ARRAY) {
++    ostringstream s; s << "Arr<" << cxxType(((const TypeArray *)ct)->getBase()) << "," << dec << ((const TypeArray *)ct)->numElements() << ">"; return s.str();
++  }
++  if (ct->getName().size()==0) return "anon";
++  return ct->getDisplayName();
++}
++static string cxxTag(const string &t,const string &name)
++{
++  string r = "GQ";
++  for(size_t i=0;i<t.size();++i) { char c=t[i]; if (c=='<') r+="Zl"; else if (c=='>') r+="Zr"; else if (c==',') r+="Zc"; else if (c==' ') r+="Zs"; else r+=c; }
++  return r+"QQ"+name+"QE";
++}
++static string cxxSized(int4 sz)
++{
++  return sz==1 ? "undefined1" : sz==2 ? "undefined2" : sz==8 ? "undefined8" : "undefined4";
++}
++
+ void PrintC::pushTypeStart(const Datatype *ct,bool noident)
+ 
+ {
+@@ -268,6 +294,8 @@
+   // the stack of types, so we can access in reverse order
+   vector<const Datatype *> typestack;
+   buildTypeStack(ct,typestack);
++  for(size_t i=0;i<typestack.size();++i)
++    if (typestack[i]->getMetatype()!=TYPE_ARRAY) { typestack.resize(i+1); break; }
+ 
+   ct = typestack.back();	// The base type
+   OpToken *tok;
+@@ -277,7 +305,11 @@
+   else
+     tok = &type_expr_space;
+ 
+-  if (ct->getName().size()==0) {	// Check for anonymous type
++  if (ct->getMetatype()==TYPE_PTR) {
++    pushOp(tok,(const PcodeOp *)0);
++    pushAtom(Atom(cxxType(ct),typetoken,EmitMarkup::type_color,ct));
++  }
++  else if (ct->getName().size()==0) {	// Check for anonymous type
+     // We could support a struct or enum declaration here
+     string nm = genericTypeName(ct);
+     pushOp(tok,(const PcodeOp *)0);
+@@ -320,7 +352,7 @@
+     if (ct->getName().size() != 0)	// This is the base type
+       break;
+     if (ct->getMetatype()==TYPE_PTR)
+-      ct = ((const TypePointer *)ct)->getPtrTo();
++      break;
+     else if (ct->getMetatype()==TYPE_ARRAY) {
+       const TypeArray *ctarray = (const TypeArray *)ct;
+       ct = ctarray->getBase();
+@@ -476,8 +508,14 @@
+     }
+   }
+   if (!option_nocasts) {
++    Datatype *from = op->getIn(0)->getHighTypeReadFacing(op);
++    bool fo = dt->getMetatype()==TYPE_FLOAT, fi = from->getMetatype()==TYPE_FLOAT;
++    if (op->code()==CPUI_FLOAT_TRUNC) fo = fi = false;
+     pushOp(&typecast,op);
+-    pushType(dt);
++    if (fo != fi)
++      pushAtom(Atom(fo ? (dt->getSize()==8 ? "bitd" : "bitf") : "biti<" + cxxType(dt) + ">",typetoken,EmitMarkup::type_color,dt));
++    else
++      pushType(dt);
+   }
+   pushVn(op->getIn(0),op,mods);
+ }
+@@ -1481,6 +1519,7 @@
+ 	  token += ".0";	// Force token to look like a floating-point value
+ 	}
+       }
++      if (sz==4) token += "f";
+     }
+   }
+   pushAtom(Atom(token,tag,EmitMarkup::const_color,op,vn,val));
+@@ -1535,9 +1574,7 @@
+ void PrintC::pushType(const Datatype *ct)
+ 
+ {
+-  pushTypeStart(ct,true);				// Print type (as if for a cast)
+-  pushAtom(Atom(EMPTY_STRING,blanktoken,EmitMarkup::no_color));
+-  pushTypeEnd(ct);
++  pushAtom(Atom(cxxType(ct),typetoken,EmitMarkup::type_color,ct));
+ }
+ 
+ /// \brief Push a \b true or \b false token to the RPN stack
+@@ -1762,6 +1799,7 @@
+ 
+ {
+   if (val==0) return false;
++  if (!option_nocasts) return false;	// (an address)
+   AddrSpace *spc = glb->getDefaultDataSpace();
+   uintb fullEncoding;
+   Address point;
+@@ -1979,6 +2017,14 @@
+   else
+     tokenColor = EmitMarkup::var_color;
+   pushSymbolScope(sym);
++  if (sym->getScope()->isGlobal() && sym->getType()->getMetatype()!=TYPE_CODE) {
++    const Datatype *st = sym->getType();
++    if (st->getMetatype()==TYPE_ARRAY)
++      pushAtom(Atom("A" + cxxTag(cxxType(((const TypeArray *)st)->getBase()),sym->getDisplayName()),vartoken,tokenColor,op,vn));
++    else
++      pushAtom(Atom(cxxTag(cxxType(st),sym->getDisplayName()),vartoken,tokenColor,op,vn));
++    return;
++  }
+   if (sym->hasMergeProblems() && vn != (Varnode *)0) {
+     HighVariable *high = vn->getHigh();
+     if (high->isUnmerged()) {
+@@ -2001,8 +2047,14 @@
+ 				   const Varnode *vn,const PcodeOp *op)
+ {
+   ostringstream s;
+-  s << addr.getSpace()->getName();
+-  addr.printRaw(s);
++  if (addr.getSpace()->getName()=="ram") {
++    ostringstream h; h << "0x" << hex << addr.getOffset();
++    s << cxxTag(vn != (const Varnode *)0 ? cxxType(vn->getHighTypeReadFacing(op)) : string("undefined4"),h.str());
++  }
++  else {
++    s << addr.getSpace()->getName();
++    addr.printRaw(s);
++  }
+   pushAtom(Atom(s.str(),vartoken,EmitMarkup::var_color,op,vn));
+ }
+ 
+@@ -2139,7 +2191,7 @@
+ 
+   // We prepend an underscore to indicate a close
+   // but not quite match
+-    string nm = '_'+sym->getDisplayName();
++    string nm = cxxTag(vn != (const Varnode *)0 && vn->getSize()==sz ? cxxType(vn->getHighTypeReadFacing(op)) : cxxSized(sz), sym->getDisplayName());
+     pushAtom(Atom(nm,vartoken,EmitMarkup::var_color,op,vn));
+   }
+   else

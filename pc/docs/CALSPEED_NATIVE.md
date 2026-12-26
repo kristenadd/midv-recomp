@@ -3,6 +3,8 @@
 A program of its own for the Mac and for the Arcade1Up cabinet: no emulated processor, no Voodoo, no sound board. It reads the
 game's own disk image and draws with OpenGL (4.1 on the Mac, ES 3.0 on Android).
 
+How it came about, step by step, with the faults and how to do it again: [CALSPEED_PORTING.md](CALSPEED_PORTING.md).
+
 ## What it is made of
 
 | Part | Where | How it came about |
@@ -46,11 +48,10 @@ takes the same time at 30 and at 60, within 4 %.
 
 ## Making it
 
-1. The program: `CODE/vmunix` from the disk (`tools/csfs.py` unpacks the image), an ELF file with symbols.
-2. Ghidra with `calspeed/tools/ghidra/Export.java` writes its functions as text; `lostret.py` finds return values it lost.
-3. `python3 calspeed/tools/port.py <text> <symbols> calspeed/src/game` writes the C++. `port_fixes.txt` holds what is replaced
-   by hand, each with its reason.
-4. Mac: `cmake -S calspeed -B build-calspeed && cmake --build build-calspeed`. Cabinet: `ports/android/calspeed.sh`.
+1. `calspeed/tools/make_source.sh <calspeed.chd>` writes the game's C++ from the player's copy: the disk's files, the program and its
+   symbols (`CODE/vmunix`), Ghidra with a changed printer (`tools/ghidra`), `port.py`. `port_fixes.txt` holds what is replaced by hand,
+   each with its reason. `lostret.py` finds return values Ghidra lost, after a change to `Export.java`.
+2. Mac: `cmake -S calspeed -B build-calspeed && cmake --build build-calspeed`. Cabinet: `ports/android/calspeed.sh`.
 
 `char` must have a sign (`-fsigned-char`; ARM's Android has none by default): without it the car select stopped with "Bad
 Sector Index". A `byte` less a number compared without a sign needs the cast written out (the checkpoint times were read wrongly).
