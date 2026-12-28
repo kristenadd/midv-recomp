@@ -41,6 +41,7 @@
 #include "machine/recomp_module.h"
 #include "machine/zeus2_telemetry.h"
 #include "input/ffb_modern.h"
+#include "input/wheel_shake.h"
 #include "video/png_io.h"
 #ifdef _WIN32
 #include "profiler.h"
@@ -403,6 +404,14 @@ int main(int argc, char **argv)
 				for (int r = 0; r < 10; r++) std::fprintf(stderr, " %.0f %.0f", ExoticaPilot::word(m, 0x10C05 + r * 0xE3), ExoticaPilot::word(m, 0x10C05 + r * 0xE3 + 2));
 				std::fprintf(stderr, " %u\n", m.peek(0x5B6));
 			}
+		}
+		if (std::getenv("SHAKELOG"))
+		{   // SHAKELOG=1: per vblank of a race what the cabinet's wheel motor is made of (input/wheel_shake.h) and asked for, weak / normal / strong
+			static WheelShake ws[3]; static ShakeStrength st[3]; static const bool named = ShakeStrength::named("weak", st[0]) && ShakeStrength::named("normal", st[1]) && ShakeStrength::named("strong", st[2]); (void)named;
+			static ZeusTelemetry zt; Telemetry t; const bool ok = zt.read(m, t); const int motor = int8_t(m.outputs.wheel_motor); float v[3];
+			for (int i = 0; i < 3; i++) v[i] = ws[i].tick(st[i], ok, t, motor);
+			if (ok) std::fprintf(stderr, "SH %d motor=%d spd=%.0f skid=%.2f on=%X air=%d%d surf=%.2f spin=%d wreck=%d light=%u obj=%u wall=%u animal=%u hard=%u car=%u acc=%.1f/%.1f contact=%d | %.2f %.2f %.2f\n", f, motor, t.speed, t.skid, t.onroad, t.air_front, t.air_rear, t.surf_amp, t.spin, t.wreck,
+			                t.hits_light, t.hits_object, t.hits_wall, t.hits_animal, t.hits_hard, t.car_hits, t.lat_acc, t.long_acc, t.contact, v[0], v[1], v[2]);
 		}
 		if (const char *tl = std::getenv("TLOG"))
 		{

@@ -12,13 +12,15 @@
 //
 // Launch extras: free_play (0, 1), difficulty (1 easiest to 6 hardest), fps (60, or the board's 30 on the road),
 // resolution (1, 2 times the board's 512x384, or native: the screen's, as without it): also when the launcher comes back to a
-// running game with others; volume (percent). For tests: size=<w>x<h> the picture's, inputs=<file>, track, drive, noclock, trace, stats=1,
+// running game with others; volume (percent); rumble (off, weak, normal, strong): the wheel's motor. For tests: size=<w>x<h> the picture's, inputs=<file>, track, drive, noclock, trace, stats=1,
 // shot=<ticks>, fresh=1 (nothing kept is read or written), finish=1 (waits for the GPU, to time it).
 #include "game/calls.h"
 #include "game/gfx.h"
 #include "game/host.h"
 #include "game/names.h"
 #include "gl.h"
+#include "input/wheel_relay_android.h"
+#include "input/wheel_shake.h"
 #include "platform/os.h"
 #include "video/png_io.h"
 #include <EGL/egl.h>
@@ -121,6 +123,7 @@ void open_sound()
 constexpr uint16_t RAW_START = 0x0020, RAW_LEVER_UP = 0x0040, RAW_VIEW = 0x0080, RAW_LIVE = 0x0200, RAW_LEVER_DOWN = 0x4000;
 std::atomic<int> s_raw_wheel{128}, s_raw_gas{255}, s_raw_brake{255}, s_raw_buttons{0}; bool s_cabinet = false, s_floor_new = false; int s_floor[2] = {96, 96};
 std::string s_floor_file; bool s_keys[AKEYCODE_PROFILE_SWITCH + 1]; float s_stick = 0, s_trig[2] = {0, 0};
+WheelRelay s_wheel; ShakeStrength s_strength{}; bool s_shaking = false;   // (the wheel's motor)
 void cabinet_reader()
 {
 	os::pin_thread_to_core(0);
@@ -138,7 +141,7 @@ void start_cabinet()
 	const int f = open("/dev/umidokey3", O_RDONLY); if (f < 0) return;
 	uint8_t b[8]; s_cabinet = read(f, b, sizeof b) >= 3; close(f); if (!s_cabinet) return;
 	if (FILE *p = std::fopen(s_floor_file.c_str(), "r")) { if (std::fscanf(p, "%d %d", &s_floor[0], &s_floor[1]) != 2) s_floor[0] = s_floor[1] = 96; std::fclose(p); }
-	std::thread(cabinet_reader).detach(); LOG("reading the cabinet's wheel, pedals and buttons");
+	std::thread(cabinet_reader).detach(); s_wheel.start(s_app->activity); LOG("reading the cabinet's wheel, pedals and buttons");
 }
 int pedal(int raw, int &floor)                                     // 0..100; the travel learns the lowest seen
 {
@@ -263,6 +266,11 @@ void input()
 		brake = std::max({s_cabinet ? pedal(s_raw_brake, s_floor[1]) : 0, int(s_trig[1] * 100), key(AKEYCODE_DPAD_DOWN) || key(AKEYCODE_BUTTON_B) ? 100 : 0});
 	}
 	game::g_host.switches = sys << 16 | in1;
+	if (s_shaking)
+	{
+		static WheelShake shake; Telemetry t; t.valid = true; t.car_hits = game::g_host.bumps;
+		s_wheel.set(shake.tick(s_strength, state == 12, t, game::g_host.force_low, game::g_host.force_high)); game::g_host.force_seen();
+	}
 	*game::host(game::k_ad8val) = uint8_t(int8_t(wheel)); *game::host(0x804919c9) = uint8_t(gas); *game::host(0x804919ca) = uint8_t(brake);
 }
 
@@ -315,6 +323,8 @@ void settings()
 	const std::string r = option("resolution"); const int by = r.empty() ? 0 : std::atoi(r.c_str()), shown = std::min(s_sw, s_sh * 4 / 3);
 	if (by == 1 || by == 2) game::gfx_resize(512 * by, 384 * by); else if (r == "native" && shown > 0) game::gfx_resize(shown, shown * 3 / 4);
 	if (!r.empty()) LOG("resolution %s", r.c_str());
+	const std::string rumble = option("rumble"); s_shaking = ShakeStrength::named(rumble.c_str(), s_strength);
+	LOG("wheel feedback %s", rumble.empty() ? "normal" : rumble.c_str());
 	LOG("free play %d, difficulty %d, %d pictures a second", f, d, game::g_host.board_pace ? 30 : 60);
 }
 void log(int line, const char *t) { if (s_stats) LOG("[%d] %d: %s", s_tick, line, t); }

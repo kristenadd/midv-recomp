@@ -45,12 +45,15 @@
 #include <vector>
 
 #include "audio/dcs.h"
+#include "input/wheel_relay_android.h"
+#include "input/wheel_shake.h"
 #include "machine/cmos.h"
 #include "machine/midvunit.h"
 #include "machine/exotica_pilot.h"
 #include "machine/midzeus2.h"
 #include "machine/offroad_pilot.h"
 #include "machine/telemetry.h"
+#include "machine/zeus2_telemetry.h"
 #include "machine/recomp_module.h"
 #include "platform/os.h"
 #include "audio/dcs2.h"
@@ -512,6 +515,7 @@ constexpr uint16_t RAW_START = 0x0020, RAW_LEVER_UP = 0x0040, RAW_VIEW = 0x0080,
 constexpr int PEDAL_REST = 255, PEDAL_DEAD = 6;
 std::atomic<int> g_raw_wheel{128}, g_raw_gas{PEDAL_REST}, g_raw_brake{PEDAL_REST}, g_raw_buttons{0};
 bool g_cabinet = false;
+WheelRelay g_wheel;
 int g_gas_floor = 96, g_brake_floor = 96;
 bool g_floors_changed = false;
 std::string g_floors_path;
@@ -545,6 +549,7 @@ void start_cabinet()
 		std::fclose(f);
 	}
 	std::thread(cabinet_reader).detach();
+	g_wheel.start(g_app->activity);
 	LOG("reading the cabinet's wheel, pedals and buttons");
 }
 
@@ -658,6 +663,14 @@ void read_events(bool block)
 // is left alone (the service menu may have changed it since).
 struct LaunchSettings
 {
+	ShakeStrength shake{};     // the cabinet's wheel motor (extra rumble: off, weak, normal, strong; normal without it)
+	bool shaking = false;
+	void apply_shake()
+	{
+		const std::string r = intent_option("rumble");
+		shaking = ShakeStrength::named(r.c_str(), shake);
+		LOG("wheel feedback: %s", r.empty() ? "normal" : r.c_str());
+	}
 	int free_play = -1, difficulty = -1, attract_sound = -1, volume = -1;
 	static constexpr int VOLUME = 90;   // percent: a new save's volume when the launcher gives none
 
@@ -669,6 +682,7 @@ struct LaunchSettings
 	}
 	void apply(MidVUnit &m, bool world, bool offroad, bool new_save = false)
 	{
+		apply_shake();
 		// (Cruis'n World's cells and Off Road Challenge's: launcher.cpp, world_adjustments and offroad_adjustments)
 		auto give = [&](const char *name, int &last, int index, int max)
 		{
@@ -898,6 +912,7 @@ void android_main(android_app *app)
 	// The emulation, held to the sound: a frame whenever less than 80 ms of it is queued (the machine's 57.9 Hz on
 	// the sound's own clock - the panel's 63.65 Hz shows the newest picture)
 	Controls controls;
+	WheelShake wheel_shake;
 	// (launch extra autoplay=1, for tests: a coin, START now and then, the throttle down - the game's own course)
 	const bool autoplay = intent_option("autoplay") == "1";
 	uint64_t played = 0;
@@ -942,6 +957,7 @@ void android_main(android_app *app)
 		const double t0 = os::seconds();
 		m->run_frame();
 		const double dt = os::seconds() - t0;
+		if (settings.shaking) { Telemetry t; const bool race = !m->in_attract() && m->read_telemetry(t); g_wheel.set(wheel_shake.tick(settings.shake, race, t, int8_t(m->wheel_motor))); }
 		stat_emu += dt; stat_worst = std::max(stat_worst, dt);
 		if (dt > 0.06)
 		{

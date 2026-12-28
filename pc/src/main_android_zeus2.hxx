@@ -153,7 +153,9 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 
 	int free_play = -1, difficulty = -1, attract_sound = -1, volume = -1;
 	bool new_save = false;
+	LaunchSettings wheel;
 	auto settings = [&]() {
+		wheel.apply_shake();
 		auto give = [&](const char *name, int &last, int n, int max) {
 			const int v = LaunchSettings::number(name, max);
 			if (v < 0 || v == last) return;
@@ -228,6 +230,8 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 
 	// The emulation, held to the sound (main_android.cpp's loop: the panel's 63.65 Hz shows the board's 57.13 pictures)
 	Controls controls;
+	WheelShake wheel_shake;
+	ZeusTelemetry telemetry;
 	const bool autoplay = intent_option("autoplay") == "1";
 	ExoticaPilot pilot;
 	pilot.menu_wheel = uint8_t(std::max(LaunchSettings::number("menuwheel", 255), 0) ? LaunchSettings::number("menuwheel", 255) : 128);
@@ -256,6 +260,7 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 		const uint64_t c0 = m->wait_cycles_skipped + m->sort_cycles_skipped;
 		m->run_frame();
 		const double dt = os::seconds() - t0;
+		if (wheel.shaking) { Telemetry t; const bool race = telemetry.read(*m, t); g_wheel.set(wheel_shake.tick(wheel.shake, race, t, int8_t(m->outputs.wheel_motor))); }
 		if (tl)
 		{
 			std::fprintf(tl.get(), "%llu %u %.2f %.2f %.2f %.0f %.2f %.0f %u %u %u\n", (unsigned long long)++tl_frame, unsigned(m->peek(0x78)), dt * 1e3, (m->zeus().split_waited() - z0) * 1e3,

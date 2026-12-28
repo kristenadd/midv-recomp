@@ -21,6 +21,7 @@
 #include "machine/telemetry.h"
 #include "machine/offroad_pilot.h"
 #include "input/ffb_modern.h"
+#include "input/wheel_shake.h"
 #include "../third_party/miniz/miniz.h"
 
 int main(int argc, char **argv)
@@ -848,6 +849,14 @@ int main(int argc, char **argv)
 					        t.surf_amp, t.surf_hz, t.surf_grain, t.surf_drag, t.surf_pull, osum / float(std::max(1, on)), 10);
 				osum = 0; on = 0;
 			}
+		}
+		if (getenv("SHAKELOG"))
+		{   // SHAKELOG=1: per vblank of a race what the cabinet's wheel motor is made of (input/wheel_shake.h) and asked for, weak / normal / strong
+			static WheelShake ws[3]; static ShakeStrength st[3]; static const bool named = ShakeStrength::named("weak", st[0]) && ShakeStrength::named("normal", st[1]) && ShakeStrength::named("strong", st[2]); (void)named;
+			Telemetry t; const bool ok = !m.in_attract() && m.read_telemetry(t); const int motor = int8_t(m.wheel_motor); float v[3];
+			for (int i = 0; i < 3; i++) v[i] = ws[i].tick(st[i], ok, t, motor);
+			if (ok) fprintf(stderr, "SH %d motor=%d spd=%.0f skid=%.2f on=%X air=%d%d surf=%.2f spin=%d wreck=%d light=%u obj=%u wall=%u animal=%u hard=%u car=%u acc=%.1f/%.1f contact=%d | %.2f %.2f %.2f\n", f, motor, t.speed, t.skid, t.onroad, t.air_front, t.air_rear, t.surf_amp, t.spin, t.wreck,
+			                t.hits_light, t.hits_object, t.hits_wall, t.hits_animal, t.hits_hard, t.car_hits, t.lat_acc, t.long_acc, t.contact, v[0], v[1], v[2]);
 		}
 		if (getenv("FFBTEST"))
 		{

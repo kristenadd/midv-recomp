@@ -250,6 +250,12 @@ Off Road Challenge 0-10) and `volume` (the game's own, 0-100 percent; a new save
 `attract_sound` on, Cruis'n USA and World play their attract music at every demo drive here; the original USA plays it at
 the first of every four, the original World at one in 20 at best (`attract_sound_always`, rom_patches.cpp).
 
+The extra `rumble` (`off`, `weak`, `normal`, `strong`; `normal` without it) is the cabinet's wheel motor. It only buzzes, in
+four strengths and with no direction, so the games' own steering force can't be sent to it: it gets jolts for hits,
+landings and the force's sudden changes, and short pulses off the road, in a slide and along a wall (not with `weak`);
+nothing in menus, the attract mode or a pause (`src/input/wheel_shake.h`, `WheelMotor.java`). California Speed has it
+too. To tune it: the headless tools print each frame of a race with `SHAKELOG=1`.
+
 The power-up is not shown, and its long tests (the ROMs' checksums, the texture RAM) are left out:
 2 to 5 seconds to the attract mode instead of 7 to 9 (the V-Unit games; Cruis'n Exotica above).
 

@@ -4,6 +4,7 @@
 #include "game/host.h"
 #include "game/names.h"
 #include "gl.h"
+#include "input/wheel_shake.h"
 #include "video/png_io.h"
 #include <SDL3/SDL.h>
 #include <cstdio>
@@ -105,6 +106,14 @@ void input()                                                       // 60 times a
 		in1 |= uint32_t(gear);
 	}
 	game::g_host.switches = sys << 16 | in1;
+	if (s_stats && std::getenv("SHAKELOG"))                        // what the cabinet's wheel motor is made of and asked for (input/wheel_shake.h)
+	{
+		static WheelShake ws[3]; ShakeStrength st[3]; ShakeStrength::named("weak", st[0]); ShakeStrength::named("normal", st[1]); ShakeStrength::named("strong", st[2]);
+		auto &h = game::g_host; const int state = *reinterpret_cast<int *>(game::host(game::k_Game)); Telemetry t; t.valid = true; t.car_hits = h.bumps; float v[3];
+		for (int i = 0; i < 3; i++) v[i] = ws[i].tick(st[i], state == 12, t, h.force_low, h.force_high);
+		if (state >= 10 && state <= 12) std::printf("SH %d state=%d motor=%d low=%d high=%d car=%u | %.2f %.2f %.2f\n", s_tick, state, h.force, h.force_low, h.force_high, h.bumps, v[0], v[1], v[2]);
+		h.force_seen();
+	}
 	*game::host(game::k_ad8val) = uint8_t(int8_t(wheel)); *game::host(0x804919c9) = uint8_t(gas); *game::host(0x804919ca) = uint8_t(brake);
 }
 void present(int interval)

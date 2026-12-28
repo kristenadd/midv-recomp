@@ -280,7 +280,12 @@ uint ctl_mod_latch(W v)
 	if (int32_t(x) < 0) g_host.lamps &= x; else g_host.lamps |= x;
 	return g_host.lamps;
 }
-void SetForce(W f) { g_host.force = f.i(); }
+void SetForce(W f)                                                 // (248 times a second, by DoFeedback)
+{
+	g_host.force = f.i(); g_host.force_low = std::min(g_host.force_low, g_host.force); g_host.force_high = std::max(g_host.force_high, g_host.force);
+	static int was = 0; const int left = G(int, 0x803d8e0c); if (left > 0 && left >= was) g_host.bumps++;   // (a jolt counts down by one a call: this is a new one)
+	was = left;
+}
 void ControlInit()
 {
 	ResetFeedback();

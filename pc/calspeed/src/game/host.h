@@ -18,7 +18,9 @@ struct Host
 	void (*show_text)() = nullptr;
 	void (*present)(int interval) = nullptr;                       // a picture is ready
 	uint32_t switches = 0, debug_switches = 0, lamps = 0;          // as the board's registers have them
-	int force = 0;                                                 // what the wheel's motor is asked for
+	int force = 0;                                                 // what the wheel's motor is asked for, -127..127
+	int force_low = 0, force_high = 0; uint32_t bumps = 0;         // the furthest it went since force_seen(), and the jolts the game gave it (SetFBBump)
+	void force_seen() { force_low = force_high = force; }
 	bool reader = true;                                            // the disk is read by a thread of its own
 	void (*reader_start)() = nullptr;                              // first thing on the reader's thread
 	bool sharp = true;                                             // the flat pictures and the flag girls enlarged with sharp edges
