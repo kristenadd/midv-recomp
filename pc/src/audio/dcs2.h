@@ -60,6 +60,7 @@ public:
 
 	// The I/O ASIC's line callbacks (MAME's set_io_callbacks): its sound status bits 6 (output full) and 7 (input empty)
 	std::function<void(int)> on_output_full, on_input_empty;
+	std::function<void()> on_output;   // (attached to a scheduler) a word for the host is in the latch
 	// The I/O ASIC's sound FIFO (MAME's set_fifo_callbacks). Unset, they answer as the I/O
 	// ASIC does with an empty FIFO: status 0x08, data 0.
 	std::function<uint16_t()> fifo_data_r, fifo_status_r;

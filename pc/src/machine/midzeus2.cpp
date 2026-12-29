@@ -196,7 +196,9 @@ void MidZeus2::frame_sync()
 void MidZeus2::find_wait()
 {
 	m_wait_at = ~0u;
-	m_cpu->hook_pc[kWaitHook] = m_cpu->hook_pc[kWaitHook + 1] = ~0u;
+	m_cpu->hook_pc[kWaitHook] = m_cpu->hook_pc[kWaitHook + 1] = m_cpu->hook_pc[kWaitHook + 2] = m_cpu->hook_pc[kWaitHook + 4] = ~0u;
+	m_reply_at[0] = m_reply_at[1] = ~0u;
+	m_reply_slice = msched::attotime::never;
 	m_sort_at = ~0u;
 	m_sort_done = false;
 	if (!threads) return;
@@ -212,6 +214,14 @@ void MidZeus2::find_wait()
 			m_cpu->hook_pc[kWaitHook + 1] = m_sort_at;
 			break;
 		}
+	// (the replies': SUBI 1,R5 / BN <out of time> / LDI *AR0,R0 / TSTB 40h,R0 / BZ back)
+	int replies = 0;
+	for (uint32_t i = 0; i + 4 < 0x20000 && replies < 2; i++)
+		if (m_ram0[i] == 0x18650001 && (m_ram0[i + 1] >> 16) == 0x6A08 && m_ram0[i + 2] == 0x0840C000 && m_ram0[i + 3] == 0x1A600040 && m_ram0[i + 4] == 0x6A05FFFB)
+		{
+			m_cpu->hook_pc[kWaitHook + 2 + 2 * replies] = i;
+			m_reply_at[replies++] = i;
+		}
 	for (uint32_t i = 0; i + 3 < 0x20000; i++)
 		if (m_ram0[i] == 0x08610001 && (m_ram0[i + 1] >> 16) == 0x1521 && (m_ram0[i + 2] >> 16) == 0x0820 && m_ram0[i + 3] == 0x6A06FFFE &&
 		    (m_ram0[i + 1] & 0xffff) == (m_ram0[i + 2] & 0xffff))
@@ -225,6 +235,7 @@ void MidZeus2::find_wait()
 
 bool MidZeus2::wait_hook()
 {
+	if (m_tests_at[0]) chip_tests_back();   // (the main loop: the power-up is over)
 	if (m_ram0[m_wait_word] == 0) return false;
 	waits_skipped++;
 	wait_cycles_skipped += uint64_t(std::max(0, *m_cpu->icount_ptr()));
@@ -266,6 +277,80 @@ bool MidZeus2::sort_hook()
 	m_sort_done = true;
 	m_sort_slice = m_sched->basetime();
 	m_sort_icount = *m_cpu->icount_ptr();
+	return false;
+}
+
+// The power-up's CPU BOARD TEST (2.4: 72CE; the V-Unit games' TEST_CHIPS, rom_patches.cpp skip_chip_tests): seven words a
+// chip - what to add up, the box's corners, the name, 1 for a ROM. A first word -1 with a 0 for the ROM ends the list, so
+// the first chip gets those, in both boards' lists; the words are put back when the game's main loop runs, for the TEST
+// menu. Then the screen stands for 9001 x 10001 NOPs: LDI 2328h,AR5 / RPTS 2710h / NOP / DBU AR5: a hook at the RPTS ends it.
+void MidZeus2::find_chip_tests()
+{
+	m_tests_at[0] = m_tests_at[1] = 0;
+	m_tests_pause = m_cpu->hook_pc[kWaitHook + 3] = ~0u;
+	if (!skip_chip_tests) return;
+	int lists = 0;
+	for (uint32_t i = 0; i + 14 * 7 < 0x20000 && lists < 2; i++)
+	{
+		if (m_ram0[i + 1] != 0x5F || m_ram0[i + 2] != 0x50 || m_ram0[i + 3] != 0x9B || m_ram0[i + 4] != 0x60) continue;   // U10
+		bool all = true;
+		for (uint32_t k = 0; k < 14 && all; k++)
+		{
+			const uint32_t *e = &m_ram0[i + k * 7];
+			all = e[0] >= 0xA00000 && e[0] < 0xC00000 && e[1] < e[3] && e[3] < 512 && e[2] < e[4] && e[4] < 400 && e[6] == 1;
+		}
+		if (all) m_tests_at[lists++] = i;
+	}
+	uint32_t pause = 0;
+	for (uint32_t i = 1; i + 3 < 0x20000 && !pause; i++)
+		if (m_ram0[i - 1] == 0x086D2328 && m_ram0[i] == 0x13FB2710 && m_ram0[i + 1] == 0x0C800000 && m_ram0[i + 2] == 0x6F40FFFD) pause = i;
+	if (lists != 2 || !pause) { m_tests_at[0] = m_tests_at[1] = 0; return; }
+	for (int n = 0; n < 2; n++)
+	{
+		uint32_t *e = &m_ram0[m_tests_at[n]];
+		m_tests_word[n][0] = e[0]; m_tests_word[n][1] = e[6];
+		e[0] = 0xffffffff; e[6] = 0;
+	}
+	m_tests_pause = m_cpu->hook_pc[kWaitHook + 3] = pause;
+}
+
+void MidZeus2::chip_tests_back()
+{
+	for (int n = 0; n < 2; n++)
+		if (m_tests_at[n]) { uint32_t *e = &m_ram0[m_tests_at[n]]; e[0] = m_tests_word[n][0]; e[6] = m_tests_word[n][1]; m_tests_at[n] = 0; }
+	m_tests_pause = ~0u;   // (the hook stays, and does nothing)
+}
+
+// The waits for a word of the sound board (2.4: C64A, C663), looked for as often as the time allows:
+// SUBI 1,R5 / BN <out of time> / LDI *AR0,R0 (SOUNDSTAT) / TSTB 40h,R0 / BZ back. With the board on a thread of its own
+// every look costs a hand-over from core to core and back, 100,000 a picture: while the board starts up (490 pictures of
+// the power-up) that was 130 ms a picture on the cabinet. Here the board runs on until it has a word or the slice ends
+// (nothing but the wait happens on this side meanwhile), and the passes that would have found nothing are left out,
+// whole: the program itself looks at the same cycle as it would have without this.
+bool MidZeus2::reply_hook()
+{
+	int &icount = *m_cpu->icount_ptr();
+	const int left = icount, pass = m_reply_icount - left, offset = m_reply_icount - m_reply_poll;
+	if (m_dcs_ring && m_reply_slice == m_sched->basetime() && m_reply_pc == m_cpu->pc() && pass > 0 && offset > 0 && offset < pass)
+	{
+		const int most = std::min(int64_t(left - offset) / pass - 1, int64_t(int32_t(m_cpu->reg(5))) - 1);
+		if (most > 0)
+		{
+			auto look = [&](int k) { icount = left - k * pass - offset; const msched::attotime t = now(); icount = left; return t; };   // (when the k-th look from here is)
+			m_dcs_ring->push({look(most), 4, 0});
+			m_dcs_ring->sync();
+			const msched::attotime reached = m_dcs_sched->time();
+			int lo = 0, hi = most;   // (the first look not before that time)
+			while (lo < hi) { const int mid = (lo + hi) / 2; if (look(mid) < reached) lo = mid + 1; else hi = mid; }
+			m_dcs_told = reached;
+			icount -= lo * pass;
+			m_cpu->set_reg(5, m_cpu->reg(5) - uint32_t(lo));
+			reply_cycles_skipped += uint64_t(lo) * uint64_t(pass);
+		}
+	}
+	m_reply_slice = m_sched->basetime();
+	m_reply_pc = m_cpu->pc();
+	m_reply_icount = icount;
 	return false;
 }
 
@@ -335,6 +420,7 @@ bool MidZeus2::load_roms(const std::string &zip_path, const std::string &version
 	m_dcs->on_audio = [this](const int16_t *s, int n, double rate) { if (on_audio) on_audio(s, n, rate); };
 	m_dcs->on_output_full = [this](int s) { if (s) m_io_sound_irq |= 0x0040; else m_io_sound_irq &= ~0x0040; if (!m_dcs_ring) ioasic_update_irq(); };
 	m_dcs->on_input_empty = [this](int s) { if (s) m_io_sound_irq |= 0x0080; else m_io_sound_irq &= ~0x0080; if (!m_dcs_ring) ioasic_update_irq(); };   // (threads: when the main CPU reads the register)
+	m_dcs->on_output = [this]() { if (m_dcs_ring && m_dcs_item.kind == 4) m_dcs_stopped = true; };   // (the board's thread: dcs_run)
 	m_dcs->fifo_status_r = [this]() { return ioasic_fifo_status(); };
 	m_dcs->fifo_data_r = []() { return uint16_t(0); };
 
@@ -385,10 +471,14 @@ void MidZeus2::reset()
 	find_draw_distance();
 	find_ring();
 	find_wait();
+	find_chip_tests();
 	m_cpu->on_hook = [this]() {
 		const uint32_t pc = m_cpu->pc();
 		if (pc == m_wait_at) return wait_hook();
 		if (pc == m_sort_at) return sort_hook();
+		if (pc == m_reply_at[0] || pc == m_reply_at[1]) return reply_hook();
+		if (pc == m_tests_pause) { m_cpu->set_reg(13, 0); return false; }
+		if (pc == m_cpu->hook_pc[kWaitHook + 3]) return false;
 		if (pc == m_ring_at) return ring_hook();
 		if (pc == m_dd_kz_at) return dd_kz_hook();
 		if (pc == m_dd_pool_at) return dd_pool_hook();
@@ -1388,6 +1478,7 @@ uint32_t MidZeus2::ioasic_r(uint32_t off)
 	case IOASIC_SOUNDSTAT:
 		result = 0;
 		if (m_dcs_ring) dcs_catch_up();
+		m_reply_poll = *m_cpu->icount_ptr();
 		if (m_dcs) result = m_dcs->ioasic_soundstat();
 		else result = 0x48;
 		break;

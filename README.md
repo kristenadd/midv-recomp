@@ -224,7 +224,7 @@ floating point is a few instructions (`c3x_fastfp.h`); two of the game's loops a
 polygons facing away are dropped before their texture and light are worked out. Of the seven tracks timed on the cabinet (the
 menu has twelve), five hold 57 frames a second throughout. The heaviest seconds of the other two still run a little slow
 (56.8 over their slowest ten seconds, of 57.1), 40-65 ms behind at most, which the 80 ms of sound kept queued cover. Each race
-begins with a gap in the sound of up to 72 ms. It takes 55-77 seconds to start, behind a progress bar. The cabinet's wheel, pedals and buttons work
+begins with a gap in the sound of up to 72 ms. It takes about 10 seconds to start, behind a progress bar. The cabinet's wheel, pedals and buttons work
 with it.
 
 California Speed is not in the Android build: it runs correctly on the cabinet as a test program, but at about a third of
@@ -261,7 +261,8 @@ nothing in menus, the attract mode or a pause (`src/input/wheel_shake.h`, `Wheel
 too. To tune it: the headless tools print each frame of a race with `SHAKELOG=1`.
 
 The power-up is not shown, and its long tests (the ROMs' checksums, the texture RAM) are left out:
-2 to 5 seconds to the attract mode instead of 7 to 9 (the V-Unit games; Cruis'n Exotica above).
+2 to 5 seconds to the attract mode instead of 7 to 9 (the V-Unit games), about 9 instead of 76 for Cruis'n Exotica, most
+of it from its waits for the sound board, which no longer go from core to core for every look (`MidZeus2::reply_hook`).
 
 The profile (`profile.sh`) lays each game's recompiled program out with its hot code together: the A53's 32 KB
 instruction cache is what limits a program of tens of megabytes. Off Road Challenge needs it (24 -> 12 ms a frame); the

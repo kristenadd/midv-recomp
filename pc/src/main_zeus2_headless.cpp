@@ -162,6 +162,7 @@ int main(int argc, char **argv)
 	if (dips >= 0) m.inputs.dips = uint16_t(dips);
 	m.fixed_clock = fixed;
 	if (std::getenv("NOBLINKFIX")) m.fix_menu_blink = false;
+	if (std::getenv("SKIPTESTS")) m.skip_chip_tests = true;   // the power-up without its chip tests (Android)
 	if (std::getenv("NOLOD")) m.no_lod = true;
 	if (const char *dd = std::getenv("DD")) m.draw_distance = std::atoi(dd);   // DD=<percent>: the draw distance (MidZeus2::draw_distance)
 	if (std::getenv("DFADE")) m.distance_fade = true;

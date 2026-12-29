@@ -494,6 +494,7 @@ void Dcs2::output_latch_w(uint16_t d)
 				set_output_full_line(1);
 			m_latch_control &= ~LCTRL_OUTPUT_EMPTY;
 			m_output_data = m_pre_output_data;
+			if (on_output) on_output();
 		});
 		return;
 	}

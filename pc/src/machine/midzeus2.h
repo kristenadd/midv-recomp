@@ -76,7 +76,10 @@ public:
 	std::function<void()> on_picture;    // (threads) a picture is complete, on the drawing's thread
 	void frame_sync();
 	double dcs_waited() const { return m_dcs_ring ? m_dcs_ring->waited : 0.0; }   // (seconds the main CPU has waited for the sound)
-	uint64_t waits_skipped = 0, wait_cycles_skipped = 0, sort_cycles_skipped = 0;
+	uint64_t waits_skipped = 0, wait_cycles_skipped = 0, sort_cycles_skipped = 0, reply_cycles_skipped = 0;
+	// The power-up without its chip tests (every ROM added up, 250 pictures) and without the empty loop that leaves their
+	// screen standing (160 pictures); the TEST menu's own keep both. Set before reset(). See find_chip_tests().
+	bool skip_chip_tests = false;
 	bool fixed_clock = false;   // the clocks read a fixed date (runs repeat)
 	// A correction of the game's program (on unless switched off before reset()): the blink of the item chosen on a menu
 	// screen (MANUAL / AUTO on the transmission screen: 8 times two palettes, 6 pictures each) ends when its object no
@@ -171,7 +174,7 @@ private:
 	uint32_t bus_read(offs_t a);
 	void bus_write(offs_t a, uint32_t d);
 	void map_bank();
-	struct DcsItem { msched::attotime at; int kind = 0, data = 0; };   // 0 only the time, 1 the reset line, 2 a word, 3 the acknowledge
+	struct DcsItem { msched::attotime at; int kind = 0, data = 0; };   // 0 only the time, 1 the reset line, 2 a word, 3 the acknowledge, 4 the time, or as far as a word for the main CPU
 	std::unique_ptr<msched::scheduler> m_dcs_sched;                     // (threads) the sound board's own time
 	std::unique_ptr<RingWorker<DcsItem>> m_dcs_ring;
 	msched::timer *m_dcs_stop = nullptr;
@@ -190,6 +193,13 @@ private:
 	int m_sort_icount = 0;
 	msched::attotime m_sort_slice;
 	bool sort_hook();
+	uint32_t m_reply_at[2] = {~0u, ~0u}, m_reply_pc = 0;                // the loops that wait for a word of the sound board
+	int m_reply_icount = 0, m_reply_poll = 0;
+	msched::attotime m_reply_slice = msched::attotime::never;
+	bool reply_hook();
+	uint32_t m_tests_at[2] = {}, m_tests_word[2][2] = {}, m_tests_pause = ~0u;   // the lists of chips, their words 0 and 6; the loop after them
+	void find_chip_tests();
+	void chip_tests_back();
 	msched::attotime now() const { return m_sched->time(); }
 
 	// the TMS320C32's peripheral registers (MAME's tms320c32_control_r / _w)
@@ -339,7 +349,7 @@ private:
 	uint32_t m_ring_at = ~0u, m_ring_w = 0, m_ring_r = 0;
 
 	static constexpr int kRingHook = kFxHook + 2 + kFxStores;   // hook slot 41
-	static constexpr int kWaitHook = kRingHook + 1;   // (and the sort's, the next)
+	static constexpr int kWaitHook = kRingHook + 1;   // (and the sort's, the wait for the sound board's, the next)
 
 	void find_ring();
 

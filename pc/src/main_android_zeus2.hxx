@@ -208,6 +208,7 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 		}
 		g_resumed.store(false);
 		settings();
+		m->skip_chip_tests = true;   // (not before: the calibration above goes by the whole power-up)
 		m->reset();
 		// the power-up at full speed, no sound, no picture, until the attract mode draws
 		const double t0 = os::seconds();
@@ -220,7 +221,7 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 			const uint64_t now = screen->polygons.load();
 			drawn = now - polys > 100 ? drawn + 1 : 0;
 			polys = now;
-			screen->powered.store(float(f) / 1390.0f);   // (version 2.4, a calibrated board)
+			screen->powered.store(float(f) / 980.0f);   // (version 2.4, a calibrated board, without the chip tests)
 			if (f > 300 && drawn >= 3) break;
 			if (f % 30 == 0) read_events(false);
 		}
