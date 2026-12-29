@@ -233,10 +233,14 @@ full speed in a race ([what was measured](pc/docs/CALSPEED.md#on-the-arcade1up-c
 ```
 pc/ports/android/profile.sh                                 # once, with the cabinet on adb: a race's profile per game
 pc/ports/android/build.sh                                   # roms/ by default; CruisnUSA.apk, CruisnWorld.apk, OffRoadChallenge.apk, CruisnExotica.apk
+adb push roms/crusnusa.zip pc/build-android/libmidv_usa.so /storage/<card>/Android/data/com.kaddington.midvrecomp.usa/files/
 adb install -r pc/build-android/CruisnUSA.apk
-adb push roms/crusnusa.zip /storage/<card>/Android/data/com.kaddington.midvrecomp.usa/files/
 adb shell am start -n com.kaddington.midvrecomp.usa/com.kaddington.midvrecomp.MidvActivity
 ```
+
+The recompiled program (`libmidv_usa.so`, 30-50 MB a game) sits on the memory card beside the ROM set, and is copied to
+memory at each start (about half a second on the cabinet): the app itself takes 2 MB of the cabinet's small storage. Push
+it again whenever the APK is made again. `CODE_IN_APK=1` puts it in the APK instead, for a device without a card.
 
 On the cabinet the game reads the wheel, the pedals (their travel learned) and the buttons itself: START, LIVE a coin,
 VIEW the next view, the shifter the gears (pulled down shifts up, as a sequential shifter's); START + LIVE held quits,

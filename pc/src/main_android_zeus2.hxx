@@ -148,7 +148,11 @@ void run_exotica(const std::string &data, const std::string &rom, int core_zeus,
 	m->zeus_core = core_zeus;
 	m->dcs_core = core_dcs;
 	exotica_inputs(m->inputs, MachineInputs{});
-	if (!recomp_load_module("libmidv_exotica.so", err)) fail("recompiled program");
+	std::string from;
+	const double t_load = os::seconds();
+	const bool loaded = load_card_module(rom, "libmidv_exotica.so", err, from);
+	if (loaded) LOG("recompiled program %s: %.2f s", from.c_str(), os::seconds() - t_load);
+	if (!loaded) fail("recompiled program");
 	else if (!m->load_roms(rom, version, err)) fail("ROM");
 
 	int free_play = -1, difficulty = -1, attract_sound = -1, volume = -1;

@@ -55,6 +55,7 @@
 #include "machine/telemetry.h"
 #include "machine/zeus2_telemetry.h"
 #include "machine/recomp_module.h"
+#include "platform/card_module_android.h"
 #include "platform/os.h"
 #include "audio/dcs2.h"
 #include "video/zeus2_gles.h"
@@ -856,9 +857,11 @@ void android_main(android_app *app)
 	}
 	std::thread renderer(render_thread);
 
-	// the recompiled program: a library of the APK (lib/armeabi-v7a, found by its name)
-	std::string err;
-	if (!recomp_load_module(world ? "libmidv_world.so" : offroad ? "libmidv_offroad.so" : "libmidv_usa.so", err)) { LOG("recompiled program: %s", err.c_str()); g_quit.store(true); }
+	// the recompiled program: beside the ROM set on the memory card, or a library of the APK (card_module_android.h)
+	std::string err, from;
+	const double t_load = os::seconds();
+	if (!load_card_module(rom, world ? "libmidv_world.so" : offroad ? "libmidv_offroad.so" : "libmidv_usa.so", err, from)) { LOG("recompiled program: %s", err.c_str()); g_quit.store(true); }
+	else LOG("recompiled program %s: %.2f s", from.c_str(), os::seconds() - t_load);
 	auto m = std::make_unique<MidVUnit>();
 	LaunchSettings settings;
 	if (!g_quit.load() && !m->load_roms(rom, version, err)) { LOG("ROM: %s", err.c_str()); g_quit.store(true); }

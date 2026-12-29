@@ -19,7 +19,11 @@ const Mips3RecompSet *mips3_recomp_sets() { return g_mips3; }
 bool recomp_load_module(const std::string &dll, std::string &err)
 {
 	void *h = os::lib_open(dll, err);
-	if (!h) return false;
+	return h && recomp_use_module(h, dll, err);
+}
+
+bool recomp_use_module(void *h, const std::string &dll, std::string &err)
+{
 	using Entry = int (*)(unsigned, const CruisnRcHost *, C3xRecompSet **, AdspRecompSet **);
 	auto entry = reinterpret_cast<Entry>(os::lib_symbol(h, "cruisn_recomp_module"));
 	C3xRecompSet *c3x = nullptr;

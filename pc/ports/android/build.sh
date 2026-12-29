@@ -12,10 +12,12 @@
 #
 # Writes pc/build-android/CruisnUSA.apk (package com.kaddington.midvrecomp.usa) and CruisnWorld.apk
 # (com.kaddington.midvrecomp.world), signed with a key of their own (ports/android/debug.keystore, made the first time,
-# not committed). An APK holds its game's recompiled program (and with INCLUDE_ROMS=1 its ROM set): it is the player's
-# own copy, not one to hand out.
+# not committed), and each game's recompiled program, pc/build-android/libmidv_<game>.so: it goes on the memory card
+# beside the ROM set, so that the app takes 2 MB of the cabinet's own storage, not 30-50 (src/platform/card_module_android.h).
+# With CODE_IN_APK=1 the APK holds the program instead, for a device without a card. The two belong together: push the
+# program again whenever the APK is made again. Both are the player's own copies, not ones to hand out.
+#   adb push crusnusa.zip pc/build-android/libmidv_usa.so /storage/<card>/Android/data/com.kaddington.midvrecomp.usa/files/
 #   adb install -r pc/build-android/CruisnUSA.apk
-#   adb push crusnusa.zip /storage/<card>/Android/data/com.kaddington.midvrecomp.usa/files/     (or INCLUDE_ROMS=1)
 #   adb shell am start -n com.kaddington.midvrecomp.usa/com.kaddington.midvrecomp.MidvActivity
 set -euo pipefail
 
@@ -86,7 +88,8 @@ for game in $games; do
 	"$host/bin/cruisn_mkmodule" --generator "$host/bin/$generator" --compiler "$tc/armv7a-linux-androideabi26-clang++" \
 		--target-flags "$cflags -mthumb -Os -static-libstdc++ -Qunused-arguments -Wl,--build-id=sha1 $fast $pgo_flags" --src "$pc/src" --rom "$(cd "$roms" && pwd)/$zip.zip" --ver "$ver" \
 		--out "$module" --work "$out/modules/work-$game"
-	"$tc/llvm-strip" -o "$lib/libmidv_$game.so" "$module"
+	"$tc/llvm-strip" -o "$out/libmidv_$game.so" "$module"
+	[ -n "${CODE_IN_APK:-}" ] && cp "$out/libmidv_$game.so" "$lib/"
 	# (the ROM set in the APK only when asked for: the cabinet has little room - otherwise the app reads it from its own
 	#  folder on the memory card, /storage/<card>/Android/data/<package>/files/<zip>.zip)
 	[ -n "${INCLUDE_ROMS:-}" ] && cp "$roms/$zip.zip" "$stage/assets/roms/"
@@ -113,5 +116,5 @@ for game in $games; do
 	"$build_tools/zipalign" -f -p 4 "$stage/unsigned.apk" "$stage/aligned.apk"
 	"$build_tools/apksigner" sign --ks "$keystore" --ks-pass pass:android --key-pass pass:android --out "$out/$apk.apk" "$stage/aligned.apk"
 	"$build_tools/apksigner" verify "$out/$apk.apk"
-	ls -la "$out/$apk.apk"
+	ls -la "$out/$apk.apk" "$out/libmidv_$game.so"
 done

@@ -7,3 +7,5 @@
 
 // loads the DLL and registers its blocks; false (and why in `err`) when it is not a module of this program
 bool recomp_load_module(const std::string &dll, std::string &err);
+// (one already loaded: h, a handle of dlopen)
+bool recomp_use_module(void *h, const std::string &name, std::string &err);

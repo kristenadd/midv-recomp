@@ -10,7 +10,7 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
-    <!-- extractNativeLibs false: the recompiled programs (about 35 MB each) are mapped from the APK as they are, not
+    <!-- extractNativeLibs false: the libraries (a recompiled program too, with CODE_IN_APK=1) are mapped from the APK as they are, not
          copied out of it - the cabinet has little room -->
     <application android:label="MidV Recomp" android:hasCode="true" android:allowBackup="false"
         android:isGame="true" android:extractNativeLibs="false"
