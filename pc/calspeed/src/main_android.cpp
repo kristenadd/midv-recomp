@@ -290,6 +290,7 @@ void present(int interval)
 	for (int n = last + 1; n <= s_tick; n++) if (s_shots.count(n)) shot(n);
 	last = s_tick;
 	const double t0 = os::seconds(); const int pw = std::min(s_sw, s_sh * 4 / 3), ph = pw * 3 / 4;
+	game::gfx_shown(pw, ph);
 	if (s_surf != EGL_NO_SURFACE) game::gfx_present((s_sw - pw) / 2, (s_sh - ph) / 2, pw, ph);
 	if (s_finish) glFinish();
 	const double t1 = os::seconds();

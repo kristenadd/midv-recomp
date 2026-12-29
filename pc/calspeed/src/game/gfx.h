@@ -8,6 +8,7 @@ namespace game {
 
 bool gfx_init(int w, int h, std::string &err);                     // the size it draws at; the context must be current
 void gfx_resize(int w, int h);                                     // between two pictures: what was drawn is gone
+void gfx_shown(int w, int h);                                      // the size gfx_present will show it at: 512 x 384's flat pictures are drawn for that
 void gfx_present(int x, int y, int w, int h);                      // the picture, with the board's gamma, into the window
 void gfx_read(std::vector<uint8_t> &rgb, int &w, int &h);          // what gfx_present would show
 void gfx_text(const char *cells, const uint8_t *colours, int columns, int rows);   // the operator's text over the picture

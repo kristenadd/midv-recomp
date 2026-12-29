@@ -89,7 +89,10 @@ Free play, difficulty (1 easiest to 6 hardest; 3 is the factory's), 60 or 30 pic
 coins, the factory's price.
 
 The flat pictures (instruments, menus) and the girls at the start and the finish are enlarged as plain pixels, all of one size: at 2.5
-times, two dots of the screen and one shared with the neighbour (`kSharp` in gfx.cpp). The full-screen films stay smooth. `--soft` on
+times, two dots of the screen and one shared with the neighbour (`kSharp` in gfx.cpp). At 1x they are drawn dot for dot (`whole_dots`): the game
+draws most of them one dot larger than what they take of the texture, which the chip's blend turned into a blur. The scene is enlarged as plain dots
+of one size, and the flat pictures are drawn over it at the size of the screen (`raise`): the girls' 128x256 dots, shown as 160x160, and the tilted
+lever's have no room in 512x384. `--shown 1280` on the Mac takes such pictures with `--shot`. The full-screen films stay smooth. `--soft` on
 the Mac gives the chip's blend, to compare.
 
 One thing differs from the board on purpose: the "th" beside the position is drawn whole; the board (MAME too) cuts the h's right

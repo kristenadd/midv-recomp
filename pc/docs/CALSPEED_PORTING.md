@@ -268,6 +268,9 @@ late pictures in a race.
 - **Resolution:** 1x (the arcade's 512x384), 2x, or the screen's own.
 - **Flat pictures** (instruments, menus, flag girls). The first attempt rounded and sharpened them, and it was not what was wanted. Now they are plain
   pixels, all the same size. At 2.5 times the size this means two whole dots and one shared with the neighbour.
+  At 1x they were still blurred, as the game draws most of them one dot larger than their artwork (8 dots for 7); now they are drawn dot for dot.
+  Taking whole dots for the stretched and turned ones too made them ragged (seen on the cabinet at once): so at 1x all flat pictures are now drawn
+  over the enlarged scene, at the screen's own size, where every dot of the artwork has its place.
 - **A thin line beside the position** was a sliver of the next digit in the same texture. Sampling now stops at the edge of the part drawn.
 - **The cut "th"** in "10th" is the arcade's own slip, seen in MAME and in videos of real machines: the program gives it 16 pixels where the
   artwork has 18. It is corrected when the program is loaded, the one deliberate change to the artwork on screen.

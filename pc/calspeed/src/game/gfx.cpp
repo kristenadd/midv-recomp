@@ -25,11 +25,11 @@ struct State
 	uint32_t constant = 0xffffffffu;
 	bool operator==(const State &) const = default;
 };
-struct Tex { GLuint id; uint32_t from, to; float su, sv; bool keyed; uint8_t clamp; bool sharp = false; };
+struct Tex { GLuint id; uint32_t from, to; float su, sv; bool keyed; uint8_t clamp; bool sharp = false; int w = 0, h = 0; };
 struct V { float x, y, oow, s, t; uint8_t c[4]; };
 struct Part { float s0 = -1e6f, t0 = -1e6f, s1 = 1e6f, t1 = 1e6f; bool operator==(const Part &) const = default; };   // of a texture, 0 to 1 across it
 struct Run { State st; Tex *tex; int first, count; Part part; };
-struct Prog { GLuint id; GLint constant, fog, ref, keyed, solid, part; };
+struct Prog { GLuint id; GLint constant, fog, ref, keyed, solid, part, whole; };
 
 std::vector<uint8_t> s_mem(kTexMemory);
 std::map<uint64_t, Tex> s_texs;                                    // by address, palette and key colour
@@ -41,7 +41,11 @@ std::vector<V> s_v;
 std::vector<Run> s_runs;
 std::map<uint64_t, Prog> s_progs;
 GLuint s_vao, s_vbo, s_fbo, s_colour, s_depth, s_fogtex, s_white, s_post, s_post_vao;
-int s_w = 512, s_h = 384;
+int s_w = 512, s_h = 384; GLint s_post_plain, s_post_ramp;
+// At 512 x 384 the flat pictures do not go into the picture but over it, at the size it is shown (s_over_w): the girls' 128 x 256 dots, the
+// tilted lever's, have no room in it. From a picture's first flat one on everything is drawn there, over the picture enlarged (raise()).
+GLuint s_over_fbo, s_over_colour, s_over_depth; int s_over_w = 0, s_over_h = 0, s_over_made = 0, s_shown_w = 0, s_shown_h = 0;
+bool s_over = false, s_over_deep = false, s_done = false;          // (drawing over it; its depths taken along; the picture was shown)
 uint8_t s_fog[64]; uint32_t s_fogrgb = 0;
 
 const char *kVs = CS_GLSL
@@ -51,11 +55,13 @@ const char *kVs = CS_GLSL
 	"  gl_Position = vec4((a_pos.x / 256.0 - 1.0) * w, (a_pos.y / 192.0 - 1.0) * w, w - 2.0 * 0.5, w); }\n";
 const char *kPostVs = CS_GLSL
 	"out vec2 v_uv; void main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1); v_uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
-// the board's video gamma (33 points a colour, straight between them)
+// the board's video gamma (33 points a colour, straight between them); a picture of 512 x 384 is enlarged as plain dots of one size (u_plain), like kSharp
 const char *kPostFs = CS_GLSL
-	"in vec2 v_uv; uniform sampler2D u_tex; out vec4 o;\n"
+	"in vec2 v_uv; uniform sampler2D u_tex; uniform float u_plain, u_ramp; out vec4 o;\n"
 	"vec3 ramp(vec3 c) { return min((28.0 + 0.89 * 255.0 * pow(c, vec3(1.0 / 1.4, 1.0 / 1.19, 1.0 / 1.4))) / 255.0, 1.0); }\n"
-	"void main() { vec3 c = texture(u_tex, v_uv).rgb; vec3 a = floor(c * 32.0 * 255.0 / 256.0); vec3 f = c * 32.0 * 255.0 / 256.0 - a;\n"
+	"void main() { vec2 uv = v_uv;\n"
+	"  if (u_plain > 0.5) { vec2 size = vec2(textureSize(u_tex, 0)), p = uv * size, e = floor(p + 0.5); uv = (e - 0.5 + clamp((p - e) / max(fwidth(p), vec2(1e-4)) + 0.5, 0.0, 1.0)) / size; }\n"
+	"  vec3 c = texture(u_tex, uv).rgb; if (u_ramp < 0.5) { o = vec4(c, 1.0); return; } vec3 a = floor(c * 32.0 * 255.0 / 256.0); vec3 f = c * 32.0 * 255.0 / 256.0 - a;\n"
 	"  o = vec4(mix(ramp(a / 32.0), ramp((a + 1.0) / 32.0), f), 1.0); }\n";
 
 GLuint shader(GLenum type, const std::string &src, std::string &err)
@@ -77,12 +83,20 @@ GLuint program(const std::string &vs, const std::string &fs, std::string &err)
 // The flat pictures (the instruments, the menus) and the flag girls were made for 512 x 384; drawn larger, the chip's straight blend
 // between their dots is a blur. Here every dot is a plain square, all of the same size whatever the scale (2.5 on the cabinet): only
 // a dot of the screen that lies across the border of two shares their colours, by how much of it is in each. Many pictures lie side by
-// side in one texture: nothing is taken from beyond the part that is drawn (u_part).
+// side in one texture: nothing is taken from beyond the part that is drawn (u_part). At 512 x 384 itself (u_whole) most are
+// drawn dot for dot (whole_dots); in the stretched and the turned ones (the girls, the wheel, the needle) each dot of the screen is the
+// average of what it covers: whole dots there would be doubled here and left out there.
 const char *kSharp =
 	"vec4 sharp(vec2 st) {\n"
-	"  vec2 size = vec2(textureSize(u_tex, 0)), p = st * size, d = max(abs(dFdx(p)) + abs(dFdy(p)), vec2(1e-4));\n"
-	"  vec4 plain = texture(u_tex, st); if (max(d.x, d.y) > 1.0) return plain;\n"
-	"  vec2 lo = floor(u_part.xy * size + 0.01), hi = max(ceil(u_part.zw * size - 0.01) - 1.0, lo), e = floor(p + 0.5), f = clamp((p - e) / d + 0.5, 0.0, 1.0); vec4 sum = vec4(0.0); float a = 0.0;\n"
+	"  vec2 size = vec2(textureSize(u_tex, 0)), p = st * size;\n"
+	"  vec2 dx = dFdx(p), dy = dFdy(p), d = max(abs(dx) + abs(dy), vec2(1e-4)), lo = floor(u_part.xy * size + 0.01), hi = max(ceil(u_part.zw * size - 0.01) - 1.0, lo);\n"
+	"  vec4 plain = texture(u_tex, st);\n"
+	"  if (u_whole > 0.5) { if (max(d.x, d.y) > 1.01 || abs(dx.y) + abs(dy.x) > 0.01) {\n"
+	"    vec4 sum = vec4(0.0); float a = 0.0;\n"
+	"    for (int i = 0; i < 16; i++) { vec2 q = (vec2(i & 3, i >> 2) - 1.5) / 4.0; vec4 t = texelFetch(u_tex, ivec2(clamp(floor(p + dx * q.x + dy * q.y), lo, hi)), 0); float s = max(t.a, u_solid); a += t.a; sum += vec4(t.rgb * s, s); }\n"
+	"    return vec4(sum.a > 0.03 ? sum.rgb / sum.a : plain.rgb, a / 16.0); } }\n"
+	"  else if (max(d.x, d.y) > 1.0) return plain;\n"
+	"  vec2 e = floor(p + 0.5), f = clamp((p - e) / d + 0.5, 0.0, 1.0); vec4 sum = vec4(0.0); float a = 0.0;\n"
 	"  for (int i = 0; i < 4; i++) { vec2 q = vec2(i & 1, i >> 1), g = mix(1.0 - f, f, q); float w = g.x * g.y;\n"
 	"    vec4 t = textureLod(u_tex, (clamp(e + q - 1.0, lo, hi) + 0.5) / size, 0.0); float s = w * max(t.a, u_solid); a += w * t.a; sum += vec4(t.rgb * s, s); }\n"
 	"  return vec4(sum.a > 0.002 ? sum.rgb / sum.a : plain.rgb, a); }\n";
@@ -118,7 +132,7 @@ Prog &prog(const State &s)
 	if (it != s_progs.end()) return it->second;
 	const char *local[2] = {"col", "u_const"}, *other[3] = {"col", "t", "u_const"};
 	const std::string fs = std::string(CS_GLSL) +
-		"in vec2 v_st; in vec4 v_col; uniform sampler2D u_tex, u_fogtab; uniform vec4 u_const; uniform vec3 u_fog; uniform float u_ref, u_keyed, u_solid; uniform vec4 u_part; out vec4 o;\n" +
+		"in vec2 v_st; in vec4 v_col; uniform sampler2D u_tex, u_fogtab; uniform vec4 u_const; uniform vec3 u_fog; uniform float u_ref, u_keyed, u_solid, u_whole; uniform vec4 u_part; out vec4 o;\n" +
 		(s.sharp ? kSharp : "") +
 		"vec3 fogged(vec3 c) {\n"
 		"  float iw = clamp(gl_FragCoord.w, 1.6e-5, 0.99999); float e = floor(-log2(iw)); float m = iw * exp2(e + 1.0);\n"
@@ -135,15 +149,27 @@ Prog &prog(const State &s)
 	if (!err.empty()) { std::fprintf(stderr, "shader: %s\n%s\n", err.c_str(), fs.c_str()); std::abort(); }
 	glUseProgram(p);
 	glUniform1i(glGetUniformLocation(p, "u_tex"), 0); glUniform1i(glGetUniformLocation(p, "u_fogtab"), 1);
-	return s_progs[k] = Prog{p, glGetUniformLocation(p, "u_const"), glGetUniformLocation(p, "u_fog"), glGetUniformLocation(p, "u_ref"), glGetUniformLocation(p, "u_keyed"), glGetUniformLocation(p, "u_solid"), glGetUniformLocation(p, "u_part")};
+	return s_progs[k] = Prog{p, glGetUniformLocation(p, "u_const"), glGetUniformLocation(p, "u_fog"), glGetUniformLocation(p, "u_ref"), glGetUniformLocation(p, "u_keyed"), glGetUniformLocation(p, "u_solid"), glGetUniformLocation(p, "u_part"), glGetUniformLocation(p, "u_whole")};
 }
 GLenum blend(int f) { static const GLenum k[8] = {GL_ZERO, GL_SRC_ALPHA, GL_SRC_COLOR, GL_DST_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_ONE_MINUS_DST_ALPHA}; return k[f & 7]; }
 
+void onto() { glBindFramebuffer(GL_FRAMEBUFFER, s_over ? s_over_fbo : s_fbo); if (s_over) glViewport(0, 0, s_over_w, s_over_h); else glViewport(0, 0, s_w, s_h); }
+void enlarged(bool ramp)                                           // the picture so far, over all of the viewport
+{
+	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glColorMask(1, 1, 1, 1);
+	glUseProgram(s_post); glUniform1f(s_post_plain, !s_over && s_w <= 512 && g_host.sharp); glUniform1f(s_post_ramp, ramp);
+	glBindVertexArray(s_post_vao); glBindTexture(GL_TEXTURE_2D, s_over ? s_over_colour : s_colour); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
 void flush()
 {
 	if (s_runs.empty()) { s_v.clear(); return; }
-	glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
-	glViewport(0, 0, s_w, s_h);
+	if (s_over && !s_over_deep) for (const Run &r : s_runs) if (r.st.depth_mode && r.st.depth_fn != 7)
+	{
+		s_over_deep = true; glDisable(GL_SCISSOR_TEST);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_over_fbo); glDepthMask(GL_TRUE);
+		glBlitFramebuffer(0, 0, s_w, s_h, 0, 0, s_over_w, s_over_h, GL_DEPTH_BUFFER_BIT, GL_NEAREST); break;
+	}
+	onto();
 	glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
 	glBindVertexArray(s_vao); glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
 	glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(s_v.size() * sizeof(V)), s_v.data(), GL_STREAM_DRAW);
@@ -154,7 +180,7 @@ void flush()
 		if (&p != was) { glUseProgram(p.id); was = &p; glUniform3f(p.fog, float(s_fogrgb >> 16 & 255) / 255, float(s_fogrgb >> 8 & 255) / 255, float(s_fogrgb & 255) / 255); }
 		glUniform4f(p.constant, float(s.constant >> 16 & 255) / 255, float(s.constant >> 8 & 255) / 255, float(s.constant & 255) / 255, float(s.constant >> 24) / 255);
 		glUniform1f(p.ref, (float(s.ref) + 0.5f) / 255); glUniform1f(p.keyed, r.tex && r.tex->keyed);
-		if (s.sharp) glUniform4f(p.part, r.part.s0, r.part.t0, r.part.s1, r.part.t1), glUniform1f(p.solid, s.src == 4 && s.dst == 0 && !r.tex->keyed);   // (its clear parts are drawn all the same: the digits)
+		if (s.sharp) glUniform1f(p.whole, !s_over && s_w <= 512), glUniform4f(p.part, r.part.s0, r.part.t0, r.part.s1, r.part.t1), glUniform1f(p.solid, s.src == 4 && s.dst == 0 && !r.tex->keyed);   // (its clear parts are drawn all the same: the digits)
 		if (s.src == 4 && s.dst == 0) glDisable(GL_BLEND); else { glEnable(GL_BLEND); glBlendFunc(blend(s.src), blend(s.dst)); }
 		if (!s.depth_mode || (s.depth_fn == 7 && !s.depth_mask)) glDisable(GL_DEPTH_TEST); else { glEnable(GL_DEPTH_TEST); glDepthFunc(GLenum(GL_NEVER + (s.depth_fn & 7))); }
 		glDepthMask(s.depth_mask && s.depth_mode);
@@ -171,9 +197,21 @@ void flush()
 	}
 	s_runs.clear(); s_v.clear();
 }
+void target(GLuint fbo, GLuint colour, GLuint depth, int w, int h);
+void raise()
+{
+	flush(); s_over_w = s_shown_w; s_over_h = s_shown_h;
+	if (!s_over_fbo) { glGenFramebuffers(1, &s_over_fbo); glGenTextures(1, &s_over_colour); glGenRenderbuffers(1, &s_over_depth); }
+	if (s_over_made != s_over_w) { s_over_made = s_over_w; target(s_over_fbo, s_over_colour, s_over_depth, s_over_w, s_over_h); }
+	glBindFramebuffer(GL_FRAMEBUFFER, s_over_fbo); glViewport(0, 0, s_over_w, s_over_h); glDisable(GL_SCISSOR_TEST);
+	enlarged(false); s_over = true; s_over_deep = false;
+}
+void next_picture() { if (s_done) { s_done = false; if (s_over) flush(), s_over = false; } }
 void want(int corners)
 {
+	next_picture();
 	s_st.sharp = g_host.sharp && s_tex && (s_flat || s_tex->sharp);
+	if (s_st.sharp && !s_over && s_w <= 512 && s_shown_w > s_w) raise();
 	if (s_runs.empty() || s_runs.back().tex != s_tex || !(s_runs.back().st == s_st) || (s_st.sharp && !(s_runs.back().part == s_part))) s_runs.push_back({s_st, s_tex, int(s_v.size()), 0, s_part});
 	s_runs.back().count += corners;
 }
@@ -185,10 +223,31 @@ V corner(const float *p)
 	const float su = s_tex ? s_tex->su : 0, sv = s_tex ? s_tex->sv : 0;
 	return {p[0], p[1], p[8] > 1e-7f ? p[8] : 1e-7f, p[9] * su, p[10] * sv, {c8(p[3]), c8(p[4]), c8(p[5]), c8(p[7])}};
 }
+// Most flat pictures are drawn one dot larger than what they take of the texture (a digit: 8 dots, from 61 to 68), so that none of
+// their dots falls on one of the screen's. At 512 x 384 the far side takes one more: dot for dot. (Not the
+// narrow ones, the small digits: they lie side by side in the texture, and the next one's edge would show; their last column is drawn twice.)
+// The big digits (the time, the speed) are drawn two larger, 31 for 29: they end two dots of the screen earlier.
+void whole_dots(V *v)
+{
+	const auto fit = [&](float V::*at, float V::*st, float n, float least, float &end) {
+		float lo = 1e9f, hi = -1e9f, from = 1e9f, to = -1e9f;
+		for (int k = 0; k < 3; k++) { const float x = v[k].*at, s = v[k].*st / v[k].oow * n; lo = std::min(lo, x); hi = std::max(hi, x); from = std::min(from, s); to = std::max(to, s); }
+		for (int k = 0; k < 3; k++) { const float x = v[k].*at, s = v[k].*st / v[k].oow * n; if ((x > lo + 0.01f && x < hi - 0.01f) || (s > from + 0.01f && s < to - 0.01f)) return; }   // (turned)
+		const float more = hi - lo - (to - from); const bool two = std::fabs(more - 2) < 0.01f && to - from > 14;
+		if (to - from < 0.5f || (std::fabs(more - 1) > 0.01f && !two) || std::fabs(lo - std::round(lo)) > 0.01f) return;
+		if (two) for (int k = 0; k < 3; k++) if (v[k].*at > hi - 0.01f) v[k].*at -= 2;
+		if (two) return;
+		for (int k = 0; k < 3; k++) if (v[k].*st / v[k].oow * n > to - 0.01f) v[k].*st += v[k].oow / n;
+		if (to - from > least) end = std::min(1.0f, (to + 1) / n);
+	};
+	fit(&V::x, &V::s, float(s_tex->w), 14, s_part.s1); fit(&V::y, &V::t, float(s_tex->h), 0, s_part.t1);
+}
 void triangle(const float *a, const float *b, const float *c)
 {
 	if (!g_ram) return;
-	V *v = more(3); v[0] = corner(a); v[1] = corner(b); v[2] = corner(c);
+	V t[3] = {corner(a), corner(b), corner(c)};
+	if (s_flat && s_w <= 512 && g_host.sharp && s_tex && s_tex->w) whole_dots(t);
+	std::copy(t, t + 3, more(3));
 }
 
 // ---- texture memory ----
@@ -274,7 +333,7 @@ Tex *bind(uint32_t at, const int *info, const uint8_t *table, uint32_t table_id,
 	else if (format == 5 || format == 14) std::memcpy(colours, table, 1024);
 	int w, h; sides(large, aspect, w, h);
 	Tex t{0, at, at + bytes_of(large, small, aspect, format), 0, 0, keyed, 0};
-	const float longer = float(std::max(w, h)); t.su = longer / (256.0f * float(w)); t.sv = longer / (256.0f * float(h));
+	t.w = w; t.h = h; const float longer = float(std::max(w, h)); t.su = longer / (256.0f * float(w)); t.sv = longer / (256.0f * float(h));
 	if (Ahead *r = ahead(content(&s_mem[at], bytes_of(large, small, aspect, format), info, colours, keyed, key)))
 	{
 		if (!r->id) make(*r);
@@ -288,19 +347,20 @@ Tex *bind(uint32_t at, const int *info, const uint8_t *table, uint32_t table_id,
 	g_gfx.bind_us += g_host.micros() - t0;
 	return &(s_texs[k] = t);
 }
-void target()
+void target(GLuint fbo, GLuint colour, GLuint depth, int w, int h)
 {
-	glBindTexture(GL_TEXTURE_2D, s_colour);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, s_w, s_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	glBindTexture(GL_TEXTURE_2D, colour);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 	for (const GLenum p : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER}) glTexParameteri(GL_TEXTURE_2D, p, GL_LINEAR);
 	for (const GLenum p : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, p, GL_CLAMP_TO_EDGE);
-	glBindRenderbuffer(GL_RENDERBUFFER, s_depth);
-	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, s_w, s_h);
-	glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_colour, 0);
-	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s_depth);
+	glBindRenderbuffer(GL_RENDERBUFFER, depth);
+	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colour, 0);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
 	glClearColor(0, 0, 0, 1); glDepthMask(GL_TRUE); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
+void target() { target(s_fbo, s_colour, s_depth, s_w, s_h); }
 
 }   // namespace
 
@@ -325,6 +385,7 @@ bool gfx_init(int w, int h, std::string &err)
 	glGenFramebuffers(1, &s_fbo); glGenTextures(1, &s_colour); glGenRenderbuffers(1, &s_depth); target();
 	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { err = "no framebuffer"; return false; }
 	s_post = program(kPostVs, kPostFs, err); if (!err.empty()) return false;
+	s_post_plain = glGetUniformLocation(s_post, "u_plain"); s_post_ramp = glGetUniformLocation(s_post, "u_ramp");
 	glGenVertexArrays(1, &s_post_vao);
 	glGenVertexArrays(1, &s_vao); glGenBuffers(1, &s_vbo); glBindVertexArray(s_vao); glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
 	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(V), reinterpret_cast<void *>(offsetof(V, x)));
@@ -348,7 +409,8 @@ bool gfx_init(int w, int h, std::string &err)
 	}
 	return true;
 }
-void gfx_resize(int w, int h) { if (w == s_w && h == s_h) return; flush(); s_w = w; s_h = h; target(); }
+void gfx_resize(int w, int h) { if (w == s_w && h == s_h) return; flush(); s_over = false; s_w = w; s_h = h; target(); }
+void gfx_shown(int w, int h) { s_shown_w = w; s_shown_h = h; }
 void gfx_present(int x, int y, int w, int h)
 {
 	flush();
@@ -356,17 +418,16 @@ void gfx_present(int x, int y, int w, int h)
 	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glColorMask(1, 1, 1, 1);
 	glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
 	glViewport(x, y, w, h);
-	glUseProgram(s_post); glBindVertexArray(s_post_vao); glBindTexture(GL_TEXTURE_2D, s_colour);
-	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	enlarged(true);
 }
 void gfx_read(std::vector<uint8_t> &rgb, int &w, int &h)
 {
 	flush();
-	GLuint f, t; glGenFramebuffers(1, &f); glGenTextures(1, &t); w = s_w; h = s_h;
+	GLuint f, t; glGenFramebuffers(1, &f); glGenTextures(1, &t); w = s_over ? s_over_w : s_w; h = s_over ? s_over_h : s_h;
 	glBindTexture(GL_TEXTURE_2D, t); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 	glBindFramebuffer(GL_FRAMEBUFFER, f); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
 	glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glColorMask(1, 1, 1, 1); glViewport(0, 0, w, h);
-	glUseProgram(s_post); glBindVertexArray(s_post_vao); glBindTexture(GL_TEXTURE_2D, s_colour); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	enlarged(true);
 	std::vector<uint8_t> px(size_t(w * h * 4)); glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
 	rgb.resize(size_t(w * h * 3));
 	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int k = 0; k < 3; k++) rgb[size_t((y * w + x) * 3 + k)] = px[size_t(((h - 1 - y) * w + x) * 4 + k)];
@@ -395,8 +456,9 @@ void grFogTable(W t)
 void grFogColorValue(W c) { if (c.u() != s_fogrgb) { flush(); s_fogrgb = c.u(); } }
 void grBufferClear(W colour, W, W)
 {
-	flush();
-	glBindFramebuffer(GL_FRAMEBUFFER, s_fbo); glViewport(0, 0, s_w, s_h); glDisable(GL_SCISSOR_TEST);
+	flush(); next_picture();
+	if (s_st.colour_mask && s_st.depth_mask) s_over = false; else if (s_st.depth_mask) s_over_deep = true;
+	onto(); glDisable(GL_SCISSOR_TEST);
 	const uint32_t c = colour.u(); glClearColor(float(c >> 16 & 255) / 255, float(c >> 8 & 255) / 255, float(c & 255) / 255, 1);
 	glDepthMask(GL_TRUE); glColorMask(1, 1, 1, 1);
 	// (the masks hold for the chip's clearing too)
@@ -406,6 +468,7 @@ uint grBufferSwap(W interval)
 {
 	flush(); if (interval.i() > 0) make_ahead();
 	if (g_host.present) g_host.present(interval.i());
+	s_done = true;
 	pump();
 	// (the board needed two pictures' time for one with a road in it, nearly always; to compare with it)
 	if (interval.i() > 0 && on_road() && g_host.board_pace) while (G(int, k_frame_ctr) < 2) idle();
